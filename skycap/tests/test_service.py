@@ -9,6 +9,7 @@ import pytest
 from aiohttp.test_utils import TestServer
 
 from skycap import CapturePool, CaptureService, record
+from skycap.cli import build_parser, build_server
 from skycap.service import build_backend
 from tests.fake_renderer import FakeRenderer
 from tests.mock_engine import MockEngine
@@ -74,3 +75,23 @@ def test_processor_kwargs_must_be_a_mapping() -> None:
 
     with pytest.raises(ValueError, match="processor_kwargs must be a mapping"):
         build_backend("http://engine", mode="tokens", tokenizer="unused", processor_kwargs=["not", "a", "mapping"])
+
+
+def test_chat_template_kwargs_reach_the_renderer(monkeypatch: pytest.MonkeyPatch) -> None:
+    import skycap.tokens.renderer
+
+    seen = {}
+
+    def renderer(tokenizer, **kwargs):
+        seen.update(kwargs)
+        return FakeRenderer()
+
+    monkeypatch.setattr(skycap.tokens.renderer, "RenderersRenderer", renderer)
+    build_backend("http://engine", mode="tokens", tokenizer="t", chat_template_kwargs={"reasoning_effort": 0.9})
+    assert seen.pop("chat_template_kwargs") == {"reasoning_effort": 0.9}
+
+    serve = ["serve", "--upstream-url", "http://engine", "--mode", "tokens", "--tokenizer", "t"]
+    build_server(build_parser().parse_args([*serve, "--chat-template-kwargs", '{"reasoning_effort": 0.5}']))
+    assert seen.pop("chat_template_kwargs") == {"reasoning_effort": 0.5}
+    with pytest.raises(SystemExit, match="must be a JSON object"):
+        build_server(build_parser().parse_args([*serve, "--chat-template-kwargs", "[0.5]"]))

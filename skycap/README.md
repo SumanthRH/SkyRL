@@ -52,6 +52,11 @@ parser. Replies then match that server's: the completion's own text as
 turn back unchanged, and a thinking model's history stays one path. With parsed
 replies, every replayed turn would lose its thinking and fork the graph.
 
+`--chat-template-kwargs` (a JSON object) passes options to the model's chat
+template on every render, the same ones `apply_chat_template` takes, e.g.
+`'{"reasoning_effort": 0.9}'`. The harness can't set them per call: skycap, not
+the engine, renders the prompt.
+
 ### Images
 
 A vision-language model's messages carry images as OpenAI `image_url` content
