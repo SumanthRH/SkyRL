@@ -221,6 +221,7 @@ def _delta_cfg(**overrides):
         max_file_size_in_gb=1.0,
         cloud_download_workers=4,
         publish_num_workers=None,
+        publish_device="cpu",
         checkpoint_load_format="vllm_multi_thread_safetensors",
         multi_thread_safetensors_max_workers=8,
     )
@@ -245,6 +246,11 @@ class TestDeltaInitInfo:
         assert info.backend == "delta"
         assert info.base_model_path == "/models/base"
         assert info.sync_dir == "/tmp/sync"
+        assert info.publish_device == "cpu"
+        assert (
+            _init_info("delta", ie_cfg=_delta_cfg(publish_device="cuda"), base_model_path="/m")[0].publish_device
+            == "cuda"
+        )
         # Identical for every server, so no rewrite.
         assert payload_fn is None
 

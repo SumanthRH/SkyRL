@@ -44,6 +44,10 @@ _DEFAULT_PINNED_STAGING_BYTE_CAP = 32 * 1024**3
 _DEFAULT_PUBLISH_NUM_WORKERS = 32
 # Payload files written/uploaded in the background at once; bounds the host memory they hold.
 _MAX_INFLIGHT_PAYLOAD_UPLOADS = 2
+_SUPPORTED_PUBLISH_DEVICES = ("cpu", "cuda")
+_PINNED_SNAPSHOT_SLAB_BYTES = 8 * 1024**3
+# publish_device="cuda": GPU memory the queued side-stream work may hold (each tensor's input plus its patch).
+_MAX_GPU_DELTA_INFLIGHT_BYTES = 4 * 1024**3
 SUPPORTED_CHECKPOINT_LOAD_FORMATS = frozenset(
     {
         "vllm_fastsafetensors",
@@ -865,6 +869,57 @@ class _StagedTensorBytes:
     pinned: bool
 
 
+@dataclass
+class _GpuDeltaWork:
+    """One tensor's delta, queued on a CUDA side stream.
+
+    When ``event`` fires, ``xor_host`` (a pinned staging buffer) holds the XOR
+    patch, ``snapshot`` (pinned) holds the current bytes, and ``changed_host``
+    holds the number of changed bytes.
+    """
+
+    name: str
+    dtype: str
+    shape: list[int]
+    nbytes: int
+    xor_host: torch.Tensor
+    snapshot: np.ndarray
+    changed_host: torch.Tensor
+    event: torch.cuda.Event
+
+
+class _PinnedSlabAllocator:
+    """Hands out pinned host buffers as slices of large pinned slabs.
+
+    Buffers are never freed individually: the publisher snapshot holds one
+    buffer per tensor for the publisher's lifetime and overwrites it in place.
+    A request larger than a slab gets its own allocation.
+    """
+
+    _ALIGN = 512
+
+    def __init__(self, slab_nbytes: int = _PINNED_SNAPSHOT_SLAB_BYTES) -> None:
+        self.slab_nbytes = slab_nbytes
+        self.slabs: list[torch.Tensor] = []
+        self._offset = 0
+        self.requested_nbytes = 0
+        self.pinned_nbytes = 0
+
+    def alloc(self, nbytes: int) -> torch.Tensor:
+        self.requested_nbytes += nbytes
+        if nbytes > self.slab_nbytes:
+            # PyTorch's pinned allocator rounds the request up to a power of two.
+            self.pinned_nbytes += 1 << (nbytes - 1).bit_length()
+            return torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+        if not self.slabs or self._offset + nbytes > self.slab_nbytes:
+            self.slabs.append(torch.empty(self.slab_nbytes, dtype=torch.uint8, pin_memory=True))
+            self.pinned_nbytes += self.slab_nbytes
+            self._offset = 0
+        out = self.slabs[-1][self._offset : self._offset + nbytes]
+        self._offset += (nbytes + self._ALIGN - 1) // self._ALIGN * self._ALIGN
+        return out
+
+
 class _PinnedStagingPool:
     def __init__(
         self, max_tensor_bytes: int, num_workers: int, byte_cap: int = _DEFAULT_PINNED_STAGING_BYTE_CAP
@@ -923,7 +978,13 @@ class DeltaCheckpointPublisher:
         publish_staging_dir: str,
         max_file_size_in_gb: float = 1.0,
         publish_num_workers: Optional[int] = None,
+        publish_device: str = "cpu",
     ) -> None:
+        if publish_device not in _SUPPORTED_PUBLISH_DEVICES:
+            raise ValueError(f"publish_device must be one of {_SUPPORTED_PUBLISH_DEVICES}, got {publish_device!r}")
+        if publish_device == "cuda" and not torch.cuda.is_available():
+            raise ValueError("publish_device='cuda' requires CUDA, but torch.cuda.is_available() is False")
+        self.publish_device = publish_device
         self.base_model_path = base_model_path
         self.sync_dir = sync_dir
         if publish_staging_dir is not None and _is_cloud_uri(publish_staging_dir):
@@ -945,6 +1006,14 @@ class DeltaCheckpointPublisher:
         self._publish_executor_workers: Optional[int] = None
         self._staging_pool: Optional[_PinnedStagingPool] = None
         self._staging_pool_signature: Optional[tuple[int, int]] = None
+        # publish_device="cuda" only: the pinned snapshot and the side streams.
+        self._snapshot_allocator: Optional[_PinnedSlabAllocator] = None
+        self._delta_streams: Optional[list[torch.cuda.Stream]] = None
+        self._delta_stream_idx = 0
+        self._gpu_inflight: deque[tuple[torch.cuda.Event, int]] = deque()
+        self._gpu_inflight_nbytes = 0
+        # Set per publish: whether the GPU path is usable, and so whether new snapshot entries are pinned.
+        self._use_gpu_delta = False
 
     @staticmethod
     def _current_rank() -> int:
@@ -975,12 +1044,37 @@ class DeltaCheckpointPublisher:
 
     def _read_base_bytes(self, name: str) -> np.ndarray:
         loc = self._base_location(name)
+        if self._use_gpu_delta:
+            return self._read_base_bytes_pinned(name, loc)
         with loc.path.open("rb") as f:
             f.seek(loc.offset)
             data = f.read(loc.nbytes)
         if len(data) != loc.nbytes:
             raise ValueError(f"Read {len(data)} bytes for {name!r}, expected {loc.nbytes}")
         return np.frombuffer(data, dtype=np.uint8).copy()
+
+    def _read_base_bytes_pinned(self, name: str, loc: TensorLocation) -> np.ndarray:
+        """Read a base tensor into pinned memory, so the snapshot can be copied to and from the GPU asynchronously."""
+        if self._snapshot_allocator is None:
+            # A small model gets one slab sized to its whole snapshot, rounded to a power of two as the
+            # pinned allocator would.
+            total = sum(loc.nbytes for loc in self._ensure_base_locations().values())
+            self._snapshot_allocator = _PinnedSlabAllocator(
+                min(_PINNED_SNAPSHOT_SLAB_BYTES, 1 << (total - 1).bit_length())
+            )
+        out = self._snapshot_allocator.alloc(loc.nbytes).numpy()
+        view = memoryview(out)
+        read = 0
+        with loc.path.open("rb", buffering=0) as f:
+            f.seek(loc.offset)
+            while read < loc.nbytes:
+                n = f.readinto(view[read:])
+                if not n:
+                    break
+                read += n
+        if read != loc.nbytes:
+            raise ValueError(f"Read {read} bytes for {name!r}, expected {loc.nbytes}")
+        return out
 
     def _snapshot_bytes(self, name: str) -> np.ndarray:
         if name not in self.snapshot:
@@ -1016,6 +1110,124 @@ class DeltaCheckpointPublisher:
         current_bytes = current_cpu.view(torch.uint8).reshape(-1).numpy().copy()
         del current, flat, current_cpu
         return _StagedTensorBytes(current_bytes, current_bytes.nbytes, pinned=False), dtype_name, shape
+
+    def _enqueue_gpu_delta(
+        self,
+        name: str,
+        tensor: torch.Tensor,
+        base: np.ndarray,
+        target_dtype: torch.dtype,
+        target_shape: list[int],
+        staging_pool: _PinnedStagingPool,
+    ) -> Optional[_GpuDeltaWork]:
+        """Queue one tensor's XOR delta on a side stream.
+
+        On the stream: copy the pinned snapshot to the GPU, XOR it with the current
+        tensor, count the changed bytes, copy the patch into a pinned staging buffer
+        and the current bytes into the snapshot. Before queuing, waits until the work
+        already on the streams holds at most ``_MAX_GPU_DELTA_INFLIGHT_BYTES`` of GPU
+        memory. Returns None when the tensor is not on a CUDA device or does not fit a
+        staging buffer; the caller then uses the CPU path.
+        """
+        current = tensor.detach()
+        if not current.is_cuda:
+            return None
+        if list(current.shape) != target_shape:
+            raise ValueError(f"Shape mismatch: current={list(current.shape)}, base={target_shape}")
+        if current.dtype != target_dtype:
+            current = current.to(dtype=target_dtype)
+        current = current.contiguous()
+        flat = current.view(torch.uint8).reshape(-1)
+        nbytes = int(flat.numel())
+        if nbytes != base.nbytes:
+            raise ValueError(f"Byte-size mismatch for {name}: current={nbytes}, base={base.nbytes}")
+        xor_host = staging_pool.acquire(nbytes)
+        if xor_host is None:
+            return None
+        try:
+            return self._launch_gpu_delta(name, current, flat, base, xor_host)
+        except BaseException:
+            staging_pool.release(xor_host)
+            raise
+
+    def _wait_gpu_inflight(self, max_nbytes: int) -> None:
+        """Block until the queued side-stream work holds at most ``max_nbytes`` of GPU memory."""
+        while self._gpu_inflight and (self._gpu_inflight_nbytes > max_nbytes or self._gpu_inflight[0][0].query()):
+            event, nbytes = self._gpu_inflight.popleft()
+            event.synchronize()
+            self._gpu_inflight_nbytes -= nbytes
+
+    def _launch_gpu_delta(
+        self, name: str, current: torch.Tensor, flat: torch.Tensor, base: np.ndarray, xor_host: torch.Tensor
+    ) -> _GpuDeltaWork:
+        nbytes = int(flat.numel())
+        if self._delta_streams is None:
+            # Two streams, so one tensor's device-to-host copies overlap the next tensor's host-to-device copy.
+            self._delta_streams = [torch.cuda.Stream(device=flat.device) for _ in range(2)]
+        if flat.device != self._delta_streams[0].device:
+            raise ValueError(
+                f"Tensor {name!r} is on {flat.device}, but the delta streams are on {self._delta_streams[0].device}"
+            )
+        self._wait_gpu_inflight(max(0, _MAX_GPU_DELTA_INFLIGHT_BYTES - 2 * nbytes))
+        stream = self._delta_streams[self._delta_stream_idx % len(self._delta_streams)]
+        self._delta_stream_idx += 1
+        snapshot = torch.from_numpy(base)
+        stream.wait_stream(torch.cuda.current_stream(flat.device))
+        with torch.cuda.stream(stream):
+            patch = torch.empty_like(flat)
+            patch.copy_(snapshot, non_blocking=True)
+            torch.bitwise_xor(flat, patch, out=patch)
+            changed = torch.count_nonzero(patch)
+            changed_host = torch.empty((), dtype=changed.dtype, pin_memory=True)
+            changed_host.copy_(changed, non_blocking=True)
+            xor_host[:nbytes].copy_(patch, non_blocking=True)
+            snapshot.copy_(flat, non_blocking=True)
+            # Blocking, so the workers waiting on it sleep instead of spinning.
+            event = torch.cuda.Event(blocking=True)
+            event.record(stream)
+        # ``flat`` was allocated on the producer's stream; keep its memory from being reused until the side stream is done.
+        flat.record_stream(stream)
+        self._gpu_inflight.append((event, 2 * nbytes))
+        self._gpu_inflight_nbytes += 2 * nbytes
+        return _GpuDeltaWork(
+            name=name,
+            dtype=_torch_dtype_name(current.dtype),
+            shape=list(current.shape),
+            nbytes=nbytes,
+            xor_host=xor_host,
+            snapshot=base,
+            changed_host=changed_host,
+            event=event,
+        )
+
+    @staticmethod
+    def _finish_gpu_delta(
+        work: _GpuDeltaWork,
+        staging_pool: _PinnedStagingPool,
+        checksum_algorithm: str,
+    ) -> _TensorPublishResult:
+        """Wait for a queued GPU delta, then checksum the updated snapshot and compress the patch on the CPU."""
+        t_total = time.perf_counter()
+        try:
+            work.event.synchronize()
+            changed_bytes = int(work.changed_host.item())
+            checksum = _checksum(memoryview(work.snapshot), checksum_algorithm)
+            compressed = None
+            if changed_bytes:
+                compressed = compress_bytes(memoryview(work.xor_host[: work.nbytes].numpy()), level=1)
+        finally:
+            staging_pool.release(work.xor_host)
+        return _TensorPublishResult(
+            name=work.name,
+            dtype=work.dtype,
+            shape=work.shape,
+            uncompressed_num_bytes=work.nbytes,
+            compressed=compressed,
+            checksum=checksum,
+            checksum_algorithm=checksum_algorithm,
+            changed_bytes=changed_bytes,
+            timings={"delta_compute_s": time.perf_counter() - t_total},
+        )
 
     @staticmethod
     def _process_tensor_delta(
@@ -1080,6 +1292,7 @@ class DeltaCheckpointPublisher:
             "upload_s": 0.0,
             "publish_s": 0.0,
             "processed_tensors": 0.0,
+            "gpu_tensors": 0.0,
             "skipped_tensors": 0.0,
             "changed_bytes": 0.0,
             "uncompressed_bytes": 0.0,
@@ -1216,6 +1429,12 @@ class DeltaCheckpointPublisher:
                 locations = self._ensure_base_locations()
                 max_tensor_bytes = max((loc.nbytes for loc in locations.values()), default=0)
                 staging_pool = self._staging_pool_for(max_tensor_bytes, num_workers)
+                self._use_gpu_delta = self.publish_device == "cuda" and staging_pool.enabled
+                if self.publish_device == "cuda" and not self._use_gpu_delta:
+                    logger.warning(
+                        "publish_device='cuda' needs the pinned staging pool, which is disabled; "
+                        "computing deltas on the CPU"
+                    )
             executor = self._publish_executor_for(num_workers) if is_source_rank else None
             for name, tensor in source:
                 if not is_source_rank:
@@ -1229,6 +1448,29 @@ class DeltaCheckpointPublisher:
                     skipped_names.add(name)
                     stats["skipped_tensors"] += 1
                     continue
+                if executor is None:
+                    raise RuntimeError("Delta checkpoint source rank is missing a publish executor")
+
+                if self._use_gpu_delta:
+                    t = time.perf_counter()
+                    work = self._enqueue_gpu_delta(
+                        name,
+                        tensor,
+                        base,
+                        target_dtype=_safetensors_dtype_to_torch(loc.dtype),
+                        target_shape=loc.shape,
+                        staging_pool=staging_pool,
+                    )
+                    stats["cpu_stage_s"] += time.perf_counter() - t
+                    if work is not None:
+                        del tensor
+                        pending.append(
+                            executor.submit(self._finish_gpu_delta, work, staging_pool, self.checksum_algorithm)
+                        )
+                        stats["gpu_tensors"] += 1
+                        if len(pending) >= max_inflight:
+                            drain_one()
+                        continue
 
                 t = time.perf_counter()
                 staged, dtype_name, shape = self._stage_tensor_for_publish(
@@ -1238,8 +1480,6 @@ class DeltaCheckpointPublisher:
                     staging_pool=staging_pool,
                 )
                 stats["cpu_stage_s"] += time.perf_counter() - t
-                if executor is None:
-                    raise RuntimeError("Delta checkpoint source rank is missing a publish executor")
                 pending.append(
                     executor.submit(
                         self._process_tensor_delta,
@@ -1268,15 +1508,28 @@ class DeltaCheckpointPublisher:
                     sorted(skipped_names)[:10],
                 )
         finally:
+            if self._delta_streams is not None:
+                # On failure, queued copies into the snapshot must not outlive the publish.
+                for stream in self._delta_streams:
+                    stream.synchronize()
+                self._gpu_inflight.clear()
+                self._gpu_inflight_nbytes = 0
             upload_executor.shutdown(wait=True)
 
         self.version = target_version
         stats["publish_s"] = time.perf_counter() - t_publish
+        if is_source_rank and self._snapshot_allocator is not None and base_version == 0:
+            logger.info(
+                "delta checkpoint publisher pinned snapshot: snapshot_nbytes=%s pinned_nbytes=%s slabs=%s",
+                self._snapshot_allocator.requested_nbytes,
+                self._snapshot_allocator.pinned_nbytes,
+                len(self._snapshot_allocator.slabs),
+            )
         ratio = stats["compressed_bytes"] / stats["uncompressed_bytes"] if stats["uncompressed_bytes"] else 0.0
         logger.info(
             "delta checkpoint publish local: rank=%s version=%s base_version=%s tensors=%s payload_files=%s "
             "uncompressed_bytes=%s compressed_bytes=%s compression_ratio=%.6f publish_s=%.3f "
-            "cpu_stage_s=%.3f delta_compute_s=%.3f upload_s=%.3f",
+            "cpu_stage_s=%.3f delta_compute_s=%.3f upload_s=%.3f gpu_tensors=%s",
             rank,
             target_version,
             base_version,
@@ -1289,6 +1542,7 @@ class DeltaCheckpointPublisher:
             stats["cpu_stage_s"],
             stats["delta_compute_s"],
             stats["upload_s"],
+            int(stats["gpu_tensors"]),
         )
         return DeltaPublishResult(
             rank=rank,

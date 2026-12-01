@@ -1487,6 +1487,19 @@ class DeltaWeightSyncConfig(BaseConfig):
     """Number of trainer-side worker threads used to compute and compress delta payloads.
     If unset, the publisher uses ``min(32, os.cpu_count())``."""
 
+    publish_device: Literal["cpu", "cuda"] = "cpu"
+    """Where the trainer computes each tensor's XOR delta against the previous version.
+
+    ``cpu``: each tensor is copied to host memory and the publish workers compute the XOR,
+    changed-byte count, checksum and zstd compression.
+
+    ``cuda``: the XOR and changed-byte count run on rank 0's GPU, and the publish workers only
+    checksum and compress, so publish needs fewer CPU cores. Each tensor's snapshot is copied to
+    the GPU and the patch and the new snapshot are copied back, about 3x the model size over PCIe
+    per publish, with up to 4 GiB of extra GPU memory in flight. The publisher's snapshot (the same
+    one the CPU path keeps, about the size of the base checkpoint) is held in pinned (page-locked)
+    host memory instead of pageable memory, so the first sync takes longer while it is pinned."""
+
     checkpoint_load_format: Literal["vllm_multi_thread_safetensors", "vllm_fastsafetensors"] = (
         "vllm_multi_thread_safetensors"
     )

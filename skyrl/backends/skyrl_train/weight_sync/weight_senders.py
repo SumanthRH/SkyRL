@@ -405,6 +405,7 @@ def _build_sender_init_info(
                 max_file_size_in_gb=delta_cfg.max_file_size_in_gb,
                 cloud_download_workers=delta_cfg.cloud_download_workers,
                 publish_num_workers=delta_cfg.publish_num_workers,
+                publish_device=delta_cfg.publish_device,
                 checkpoint_load_format=delta_cfg.checkpoint_load_format,
                 multi_thread_safetensors_max_workers=delta_cfg.multi_thread_safetensors_max_workers,
                 rank=rank,

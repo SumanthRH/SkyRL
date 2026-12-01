@@ -26,7 +26,7 @@ from tests.backends.skyrl_train.gpu.utils import (
 MODEL = "Qwen/Qwen3-0.6B"
 
 
-def _delta_sync_cfg(strategy: str, tmp_path) -> SkyRLTrainConfig:
+def _delta_sync_cfg(strategy: str, tmp_path, publish_device: str = "cpu") -> SkyRLTrainConfig:
     cfg = SkyRLTrainConfig()
     cfg.trainer.strategy = strategy
     cfg.trainer.logger = "console"
@@ -52,6 +52,7 @@ def _delta_sync_cfg(strategy: str, tmp_path) -> SkyRLTrainConfig:
         checkpoint_load_format="vllm_multi_thread_safetensors",
         multi_thread_safetensors_max_workers=2,
         publish_num_workers=2,
+        publish_device=publish_device,
     )
 
     cfg.trainer.policy.megatron_config.tensor_model_parallel_size = 1
@@ -70,8 +71,9 @@ def _delta_sync_cfg(strategy: str, tmp_path) -> SkyRLTrainConfig:
         pytest.param("megatron", marks=pytest.mark.megatron),
     ],
 )
-async def test_delta_weight_sync_sparse_update_e2e(ray_init_fixture, tmp_path, strategy):
-    cfg = _delta_sync_cfg(strategy, tmp_path)
+@pytest.mark.parametrize("publish_device", ["cpu", "cuda"])
+async def test_delta_weight_sync_sparse_update_e2e(ray_init_fixture, tmp_path, strategy, publish_device):
+    cfg = _delta_sync_cfg(strategy, tmp_path, publish_device)
     tokenizer = get_tokenizer(MODEL)
 
     async with InferenceEngineState.create(

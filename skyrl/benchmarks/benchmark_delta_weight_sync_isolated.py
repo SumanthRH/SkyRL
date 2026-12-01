@@ -87,6 +87,7 @@ def build_cfg(args: argparse.Namespace) -> SkyRLTrainConfig:
         local_checkpoint_dir=args.local_checkpoint_dir,
         max_file_size_in_gb=args.max_file_size_in_gb,
         publish_num_workers=args.publish_num_workers,
+        publish_device=args.publish_device,
         checkpoint_load_format=args.checkpoint_load_format,
         multi_thread_safetensors_max_workers=args.multi_thread_safetensors_max_workers,
     )
@@ -195,6 +196,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.6)
     parser.add_argument("--max-file-size-in-gb", type=float, default=2.0)
     parser.add_argument("--publish-num-workers", type=int, default=None)
+    parser.add_argument("--publish-device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument(
         "--checkpoint-load-format",
         default="vllm_multi_thread_safetensors",

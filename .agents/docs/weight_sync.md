@@ -407,6 +407,13 @@ patch, and writes them as safetensors payload files plus a `manifest.json` under
 `max_file_size_in_gb`; each finished file is written and uploaded on a background thread (at most
 two in flight) while the next one fills, and all uploads finish before the manifest is written.
 `publish_num_workers` (default `min(32, cpu_count)`) threads do the XOR, checksum and zstd.
+With `publish_device=cuda`, the XOR and changed-byte count run on rank 0's GPU instead: per
+tensor, on one of two side streams, the snapshot is copied to the GPU and XOR'd with the current
+tensor, then the patch is copied into a pinned staging buffer and the current bytes into the
+snapshot. The workers only checksum and compress. The snapshot lives in pinned memory (8 GiB
+slabs, `_PinnedSlabAllocator`) so these copies are asynchronous, and the queued work is capped
+at `_MAX_GPU_DELTA_INFLIGHT_BYTES` of GPU memory. If the pinned staging pool is disabled (the
+largest tensor exceeds its 32 GiB cap), the publisher computes deltas on the CPU.
 
 **Fetch (receiver, before pause).** A control-plane operation the other backends do not have:
 `SkyrlWeightSyncClient.fetch_weights` → `/fetch_weights` on every server, driven by

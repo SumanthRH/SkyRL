@@ -356,6 +356,22 @@ def test_delta_checkpoint_background_upload_failure_fails_publish(tmp_path, monk
     assert publisher.version == 0
 
 
+def test_delta_checkpoint_publisher_validates_publish_device(tmp_path, monkeypatch):
+    def make(device):
+        return DeltaCheckpointPublisher(
+            base_model_path=str(tmp_path / "base"),
+            sync_dir=str(tmp_path / "sync"),
+            publish_staging_dir=str(tmp_path / "staging_dir"),
+            publish_device=device,
+        )
+
+    with pytest.raises(ValueError, match="publish_device must be one of"):
+        make("tpu")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(ValueError, match="requires CUDA"):
+        make("cuda")
+
+
 def test_delta_checkpoint_skips_missing_lm_head_when_checkpoint_ties_embeddings(tmp_path):
     base_tensors = {"model.embed_tokens.weight": torch.zeros((4, 4), dtype=torch.bfloat16)}
     updated_embed = torch.ones((4, 4), dtype=torch.bfloat16)

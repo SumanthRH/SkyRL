@@ -62,6 +62,7 @@ class DeltaTrainerInitInfo(TrainerInitInfo):
     max_file_size_in_gb: float = 1.0
     cloud_download_workers: int = 4
     publish_num_workers: Optional[int] = None
+    publish_device: str = "cpu"
     checkpoint_load_format: str = "vllm_multi_thread_safetensors"
     multi_thread_safetensors_max_workers: int = 8
 
@@ -140,6 +141,7 @@ class DeltaTrainerWeightTransferEngine(SkyrlTrainerCapabilities, TrainerWeightTr
                 publish_staging_dir=self._init_info.publish_staging_dir,
                 max_file_size_in_gb=self._init_info.max_file_size_in_gb,
                 publish_num_workers=self._init_info.publish_num_workers,
+                publish_device=self._init_info.publish_device,
             )
 
         local_result = self._publisher.create_delta_files(self.source.iter_full())
