@@ -312,8 +312,8 @@ async def test_the_responses_route_takes_the_trajectorys_own_key() -> None:
     assert reply.status == "completed"
 
 
-async def test_a_slow_streamed_call_opens_its_stream_at_once_and_keeps_it_alive(monkeypatch) -> None:
-    # A proxy that ends a response with no first byte (a Cloudflare tunnel, after ~125 s) sees one at once.
+async def test_a_slow_streamed_call_opens_its_stream_early_and_keeps_it_alive(monkeypatch) -> None:
+    # A proxy that ends a response with no first byte (a Cloudflare tunnel, after ~125 s) sees one early.
     monkeypatch.setattr(server, "KEEPALIVE_SECONDS", 0.05)
     async with token_stack() as stack:
         created = await stack.create()
@@ -329,6 +329,7 @@ async def test_a_slow_streamed_call_opens_its_stream_at_once_and_keeps_it_alive(
 
     assert status == 200 and content_type == "text/event-stream"
     assert first == b": keep-alive\n\n" and slow.count(b": keep-alive") >= 2
+    assert b"keep-alive" not in fast  # a reply that's ready in time is sent as is
     # The comments aside, the same events as an immediate reply; the SDK reads them as usual.
     assert event_types(slow) == event_types(fast) and event_types(slow)[-1] == "response.completed"
     assert parsed.status == "completed" and parsed.output_text
@@ -351,8 +352,10 @@ async def test_a_client_that_leaves_an_open_stream_leaves_the_call_running_quiet
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
-async def test_a_call_that_fails_after_its_stream_opened_is_a_failed_response() -> None:
+async def test_a_call_that_fails_after_its_stream_opened_is_a_failed_response(monkeypatch) -> None:
+    monkeypatch.setattr(server, "KEEPALIVE_SECONDS", 0.05)
     async with token_stack() as stack:
+        stack.engine.delay = 0.3
         created = await stack.create()
         status, body, content_type = await post(stack, created, {"model": "policy", "input": "BOOM", "stream": True})
         with pytest.raises(openai.APIStatusError):
@@ -360,6 +363,19 @@ async def test_a_call_that_fails_after_its_stream_opened_is_a_failed_response() 
 
     assert status == 200 and content_type == "text/event-stream"
     assert event_types(body) == ["response.created", "response.failed"]
+
+
+async def test_a_streamed_call_that_fails_in_time_keeps_its_error_status(monkeypatch) -> None:
+    # A request refused before sampling, or an engine error within the first interval, is an HTTP error as
+    # without the early stream: a client retries a failed stream, but not a 400.
+    monkeypatch.setattr(server, "KEEPALIVE_SECONDS", 5.0)
+    async with token_stack() as stack:
+        created = await stack.create()
+        refused = await post(stack, created, {"model": "policy", "input": "hi", "stream": True, "truncation": "auto"})
+        failed = await post(stack, created, {"model": "policy", "input": "BOOM", "stream": True})
+
+    assert refused[0] == 400 and refused[2] == "application/json"
+    assert failed[0] >= 500 and failed[2] == "application/json"
 
 
 async def test_a_marked_retry_gets_the_original_reply_without_sampling_again() -> None:
