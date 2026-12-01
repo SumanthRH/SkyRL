@@ -540,11 +540,15 @@ async def _stream_early(
     """
     reply_task = asyncio.ensure_future(answer)
     stream = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
-    await stream.prepare(request)
-    while not reply_task.done():
-        await asyncio.wait({reply_task}, timeout=KEEPALIVE_SECONDS)
-        if not reply_task.done():
-            await stream.write(b": keep-alive\n\n")
+    try:
+        await stream.prepare(request)
+        while not reply_task.done():
+            await asyncio.wait({reply_task}, timeout=KEEPALIVE_SECONDS)
+            if not reply_task.done():
+                await stream.write(b": keep-alive\n\n")
+    except ConnectionResetError:
+        # The client left (its harness ended, or it gave up to retry); the call finishes for a retry regardless.
+        return stream
     try:
         reply = reply_task.result()
         body = reply.body if isinstance(reply, web.Response) and isinstance(reply.body, bytes) else b""
@@ -556,8 +560,9 @@ async def _stream_early(
     except Exception as error:  # noqa: BLE001 - the stream is open: report the failure on it
         logger.exception("call failed after its stream opened")
         body = dialect.get_dialect().failed_stream(chat, f"internal error: {error}", code="server_error")
-    await stream.write(body)
-    await stream.write_eof()
+    with contextlib.suppress(ConnectionResetError):
+        await stream.write(body)
+        await stream.write_eof()
     return stream
 
 

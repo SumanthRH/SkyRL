@@ -3,6 +3,8 @@ the fake renderer and the mock engine."""
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import Any
 
 import openai
@@ -330,6 +332,23 @@ async def test_a_slow_streamed_call_opens_its_stream_at_once_and_keeps_it_alive(
     # The comments aside, the same events as an immediate reply; the SDK reads them as usual.
     assert event_types(slow) == event_types(fast) and event_types(slow)[-1] == "response.completed"
     assert parsed.status == "completed" and parsed.output_text
+
+
+async def test_a_client_that_leaves_an_open_stream_leaves_the_call_running_quietly(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(server, "KEEPALIVE_SECONDS", 0.05)
+    async with token_stack() as stack:
+        stack.engine.delay = 0.3
+        created = await stack.create()
+        body = {"model": "policy", "input": [user("hi")], "stream": True}
+        async with stack.http.post(f"{created['base_url']}/responses", json=body) as response:
+            assert await response.content.readuntil(b"\n\n") == b": keep-alive\n\n"
+            response.close()
+        await asyncio.sleep(0.6)
+        graph = stack.server.trajectories[created["id"]].graph
+
+    # The engine answered and the reply was recorded, for a retry to get; nothing was logged as a failure.
+    assert len(stack.engine.requests) == 1 and [node.role for node in graph][-1] == "assistant"
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
 async def test_a_call_that_fails_after_its_stream_opened_is_a_failed_response() -> None:
