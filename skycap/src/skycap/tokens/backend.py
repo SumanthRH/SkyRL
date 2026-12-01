@@ -41,6 +41,9 @@ def _error(message: str, status: int, *, kind: str = "invalid_request_error", co
 
 
 class TokensBackend:
+    #: A streamed reply is built from the finished turn, so the server opens the stream before it (``server``).
+    buffers_streams = True
+
     def __init__(
         self,
         engine_url: str,

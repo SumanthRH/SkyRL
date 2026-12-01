@@ -148,6 +148,14 @@ class ResponsesDialect(Dialect):
         """
         if call is None or not call.stream or code != "context_length_exceeded":
             return super().error(call, message, status, kind=kind, code=code)
+        body = self.failed_stream(call, message, code=code)
+        return web.Response(body=body, content_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+    def streams_early(self, call: CallRequest) -> bool:
+        return call.stream
+
+    def failed_stream(self, call: CallRequest, message: str, *, code: str | None = None) -> bytes:
+        """``response.created`` then ``response.failed`` with ``code``, as OpenAI reports a streamed failure."""
         failed = {
             **_echo(call),
             "id": f"resp_{secrets.token_hex(16)}",
@@ -161,8 +169,7 @@ class ResponsesDialect(Dialect):
         }
         events = _Events()
         body = events("response.created", response={**failed, "status": "in_progress", "error": None})
-        body += events("response.failed", response=failed)
-        return web.Response(body=body, content_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+        return body + events("response.failed", response=failed)
 
     def unsupported_in_token_mode(self, call: CallRequest) -> str | None:
         if call.body.get("truncation") == "auto":
