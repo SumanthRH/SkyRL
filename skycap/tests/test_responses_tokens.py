@@ -153,6 +153,33 @@ async def test_reasoning_and_a_call_with_empty_content_are_matched_on_replay() -
     assert all(key(node.message) == node.match_hash for node in model_nodes)
 
 
+@pytest.mark.parametrize("declines_unnamed", [True, False])
+async def test_an_unnamed_tool_result_is_named_for_the_bridge_only_if_the_renderer_needs_it(declines_unnamed) -> None:
+    # A function_call_output carries only its call_id. A renderer that declines an unnamed tool result (Inkling 2)
+    # gets it named after the call it answers; one that renders it as is (Kimi K2) bridges it as sent, as its full
+    # render does. Either way the stored message is the one sent.
+    async with token_stack(completion=thinking_then_tool) as stack:
+        bridged: list = []
+        bridge = stack.renderer.bridge
+
+        def recording(previous_prompt, previous_completion, new_messages, tools, previous_media=()):
+            bridged.extend(m.get("name") for m in new_messages if m.get("role") == "tool")
+            if declines_unnamed and any(m.get("role") == "tool" and not m.get("name") for m in new_messages):
+                return None
+            return bridge(previous_prompt, previous_completion, new_messages, tools, previous_media)
+
+        stack.renderer.bridge = recording  # type: ignore[method-assign]
+        created = await stack.create()
+        await tool_loop(stack, created)
+        trajectory = stack.server.trajectories[created["id"]]
+        graph = trajectory.graph
+        calls = [call for node in graph if node.author == "model" for call in node.calls]
+
+    assert bridged == ([None, "search"] if declines_unnamed else [None])
+    assert len(calls) > 1 and all(call.bridged for call in calls[1:])
+    assert [node.message.get("name") for node in graph if node.role == "tool"] == [None]
+
+
 async def test_the_same_conversation_over_chat_and_responses_sends_the_same_prompts() -> None:
     async with token_stack() as stack:
         over_responses = await stack.create()
