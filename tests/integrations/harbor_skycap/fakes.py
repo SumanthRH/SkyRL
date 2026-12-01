@@ -37,6 +37,8 @@ from tests.backends.skyrl_train.sample_support_helpers import csr
 START, END, NL = 1, 2, 3
 SETUP, AGENT, VERIFY, START_TIMEOUT = 5.0, 10.0, 2.0, 600.0
 EPOCH = datetime(2026, 1, 1)
+#: Agents in these tests that Harbor installs in the sandbox (``runs_in_sandbox``).
+INSTALLED_AGENTS = ("mini-swe-agent", "codex", "claude-code")
 LAYERS, EXPERTS_PER_TOKEN, TOP_K = 2, 2, 3
 SAMPLED_LOGPROB, NEIGHBOUR_LOGPROB = float(np.log(np.float32(0.75))), float(np.log(np.float32(0.25)))
 
@@ -187,6 +189,10 @@ class FakeTrial:
         if hasattr(config, "agent"):
             # Harbor masks secret-looking env values when dumping; the agent itself gets the real ones.
             dumped["agent"]["env"] = dict(config.agent.env)
+        unknown = {"api_base", "llm_kwargs"} & set(dumped["agent"].get("kwargs") or {})
+        if dumped["agent"]["name"] in INSTALLED_AGENTS and unknown:
+            # As Harbor >= 0.25 does: an installed agent's options don't include Terminus-2's.
+            raise ValueError(f"Invalid kwargs for agent {dumped['agent']['name']!r}: {sorted(unknown)}")
         cls.configs.append(dumped)
         return cls(cls.configs[-1])
 

@@ -24,7 +24,11 @@ from skyrl.integration.harbor_skycap.harbor_generator import (  # noqa: E402
 )
 from skyrl.integration.harbor_skycap.servers import exposure_for  # noqa: E402
 from tests.integrations.harbor_skycap import test_harbor_skycap  # noqa: E402
-from tests.integrations.harbor_skycap.fakes import TOP_K, FakeRenderer  # noqa: E402
+from tests.integrations.harbor_skycap.fakes import (  # noqa: E402
+    INSTALLED_AGENTS,
+    TOP_K,
+    FakeRenderer,
+)
 from tests.integrations.harbor_skycap.test_harbor_skycap import (  # noqa: E402
     batch,
     generator_cfg,
@@ -74,6 +78,9 @@ def exposed(router, tmp_path):
 def agent_cfg(name: str) -> dict:
     cfg = harbor_cfg()
     cfg["agent"]["name"] = name
+    if name in INSTALLED_AGENTS:
+        # The template's kwargs are Terminus-2's.
+        cfg["agent"]["kwargs"] = {}
     return cfg
 
 
@@ -155,7 +162,9 @@ async def test_an_agent_in_the_sandbox_calls_skycap_on_its_exposed_url(agent, ex
         url = env["OPENAI_API_BASE"]
         # The trajectory's route on the exposed listener, never the server's own URL.
         assert url.startswith(f"{exposed.exposed_url}/t/") and not url.startswith(exposed.url)
-        assert env["HOSTED_VLLM_API_BASE"] == config["agent"]["kwargs"]["api_base"] == url
+        assert env["HOSTED_VLLM_API_BASE"] == url
+        # Not in kwargs, which Harbor (>= 0.25) refuses for an installed agent.
+        assert not {"api_base", "llm_kwargs"} & set(config["agent"]["kwargs"])
         # The server requires keys: each agent got its own trajectory's key, which it called with.
         key = env["OPENAI_API_KEY"]
         assert key.startswith("sk-skycap-") and env["HOSTED_VLLM_API_KEY"] == env["MSWEA_API_KEY"] == key

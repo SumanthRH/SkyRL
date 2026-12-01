@@ -112,6 +112,7 @@ async def test_each_server_exposes_its_harness_routes_to_agents_in_sandboxes(loc
         monkeypatch.setattr(harbor_generator, "Trial", FakeTrial)
         agent = harbor_cfg()
         agent["agent"]["name"] = "mini-swe-agent"
+        agent["agent"]["kwargs"] = {}  # the template's kwargs are Terminus-2's
         gen = harbor_generator.HarborSkycapGenerator(
             generator_cfg(), agent, servers.urls, SimpleNamespace(weight_version=1)
         )
