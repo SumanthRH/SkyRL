@@ -23,9 +23,11 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     compute_approx_kl,
     compute_gae_advantage_return,
     compute_grpo_outcome_advantage,
+    compute_loss_reduction_weights,
     compute_maxrl_advantage,
     compute_reinforce_plus_plus_outcome_advantage,
     compute_rloo_outcome_advantage,
+    reduce_kl_loss,
     reduce_loss,
     register_advantage_estimator,
     register_policy_loss,
@@ -793,3 +795,92 @@ class TestApplyLossReductionToAdvantagesMinibatch:
                 micro_batch_size=1,
                 max_seq_len=1,
             )
+
+
+def _kl_loss(kl, loss_mask, loss_reduction=None, prompt_boundaries=None, micro_batch_size=1, max_seq_len=10):
+    """The step's KL loss, with ``loss_reduction``'s weights or, when it is None, without weights."""
+    batch = TrainingInputBatch(
+        {"sequences": torch.zeros_like(loss_mask), "loss_mask": loss_mask, "attention_mask": torch.ones_like(loss_mask)}
+    )
+    normalization = MinibatchLossNormalization.from_batch(batch)
+    loss_weights = None
+    if loss_reduction is not None:
+        loss_weights = compute_loss_reduction_weights(
+            loss_mask,
+            loss_reduction,
+            micro_batch_size=micro_batch_size,
+            max_seq_len=max_seq_len,
+            prompt_boundaries=prompt_boundaries,
+            normalization=normalization,
+        )
+    return reduce_kl_loss(
+        kl * loss_mask, loss_mask, batch.real_sample_mask, normalization, loss_weights=loss_weights
+    ).item()
+
+
+class TestReduceKLLoss:
+    """Tests for reduce_kl_loss with and without loss-reduction weights."""
+
+    # Rows 0 | 1-3 form two prompts; rows 0-1 | 2-3 form two legacy microbatches.
+    KL = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]])
+    LOSS_MASK = torch.tensor([[1.0, 1.0], [1.0, 1.0], [1.0, 1.0], [1.0, 0.0]])
+    PROMPT_BOUNDARIES = [(0, 1), (1, 4)]
+
+    @pytest.mark.parametrize(
+        "loss_reduction, expected",
+        [
+            # (1+2+3+4+5+6+7) / 7
+            ("token_mean", 4.0),
+            # mean(1.5, 3.5, 5.5, 7)
+            ("sequence_mean", 4.375),
+            # (3+7+11+7) / 10 / 4
+            ("seq_mean_token_sum_norm", 0.7),
+            # mean((1+2)/2, (3+4+5+6+7)/5)
+            ("prompt_mean", 3.25),
+            # mean((1+2+3+4)/4, (5+6+7)/3)
+            ("token_mean_legacy", 4.25),
+            # Without weights: mean over trajectories of each trajectory's token mean.
+            (None, 4.375),
+        ],
+    )
+    def test_reduction(self, loss_reduction, expected):
+        actual = _kl_loss(
+            self.KL,
+            self.LOSS_MASK,
+            loss_reduction,
+            prompt_boundaries=self.PROMPT_BOUNDARIES,
+            micro_batch_size=2,
+        )
+        assert actual == pytest.approx(expected)
+
+    @pytest.mark.parametrize("loss_reduction", ["token_mean", "sequence_mean", "prompt_mean", "token_mean_legacy"])
+    def test_matches_policy_loss_reduction(self, loss_reduction):
+        """The KL loss weighs each token as the policy loss weighs its advantage."""
+        kwargs = dict(micro_batch_size=2, max_seq_len=10, prompt_boundaries=self.PROMPT_BOUNDARIES)
+        policy_loss = reduce_loss(
+            apply_loss_reduction_to_advantages_minibatch(self.KL, self.LOSS_MASK, loss_reduction, **kwargs),
+            self.LOSS_MASK,
+        )
+        assert _kl_loss(self.KL, self.LOSS_MASK, loss_reduction, **kwargs) == pytest.approx(policy_loss.item())
+
+    @pytest.mark.parametrize("loss_reduction, expected", [("token_mean", 4.0), ("prompt_mean", 6.0)])
+    def test_splitting_a_trajectory_into_rows_keeps_its_kl_weight(self, loss_reduction, expected):
+        """Step-wise training can emit one trajectory as several rows; the KL loss must not change."""
+        # Prompt 0 has one 6-token trajectory, prompt 1 one 2-token trajectory.
+        one_row = torch.tensor([[1.0, 1.0, 1.0, 3.0, 3.0, 3.0], [0.0, 0.0, 0.0, 0.0, 10.0, 10.0]])
+        one_row_mask = torch.tensor([[1.0] * 6, [0.0] * 4 + [1.0] * 2])
+        # The same tokens with prompt 0's trajectory split into three 2-token rows.
+        split = torch.tensor(
+            [[0.0] * 4 + [1.0, 1.0], [0.0] * 4 + [1.0, 3.0], [0.0] * 4 + [3.0, 3.0], one_row[1].tolist()]
+        )
+        split_mask = torch.tensor([[0.0] * 4 + [1.0, 1.0]] * 4)
+
+        unsplit_loss = _kl_loss(one_row, one_row_mask, loss_reduction, prompt_boundaries=[(0, 1), (1, 2)])
+        split_loss = _kl_loss(split, split_mask, loss_reduction, prompt_boundaries=[(0, 3), (3, 4)])
+        assert unsplit_loss == pytest.approx(expected)
+        assert split_loss == pytest.approx(expected)
+
+        # Without weights, each row is one trajectory of a sequence mean: splitting the 6-token
+        # trajectory into three rows raises its share of the KL loss from 1/2 to 3/4.
+        assert _kl_loss(one_row, one_row_mask) == pytest.approx((2.0 + 10.0) / 2)
+        assert _kl_loss(split, split_mask) == pytest.approx((1.0 + 2.0 + 3.0 + 10.0) / 4)

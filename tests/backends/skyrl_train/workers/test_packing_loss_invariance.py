@@ -14,7 +14,12 @@ from skyrl.backends.skyrl_train.training_batch import (
 from skyrl.backends.skyrl_train.utils.loss_normalization import (
     MinibatchLossNormalization,
 )
-from skyrl.backends.skyrl_train.utils.ppo_utils import ppo_critic_loss, ppo_policy_loss
+from skyrl.backends.skyrl_train.utils.ppo_utils import (
+    compute_approx_kl,
+    compute_loss_reduction_weights,
+    ppo_critic_loss,
+    ppo_policy_loss,
+)
 from skyrl.backends.skyrl_train.workers.worker import CriticWorkerBase, PolicyWorkerBase
 from skyrl.train.config import TrainerConfig
 
@@ -67,8 +72,11 @@ def make_batch():
     return data
 
 
-def run_worker(critic, micro_size, token_budget, pad_size=0, calls=None):
-    """Train one optimizer step, over ``calls`` (row slices sharing the step's denominators) if given."""
+def run_worker(critic, micro_size, token_budget, pad_size=0, calls=None, loss_reduction=None):
+    """Train one optimizer step, over ``calls`` (row slices sharing the step's denominators) if given.
+
+    With ``loss_reduction``, the batch carries that reduction's ``loss_weights``, as the trainer sets them.
+    """
     worker_type = CriticWorkerBase if critic else PolicyWorkerBase
     worker = object.__new__(worker_type)
     worker.cfg = TrainerConfig()
@@ -88,6 +96,10 @@ def run_worker(critic, micro_size, token_budget, pad_size=0, calls=None):
     worker.policy_loss_fn = ppo_policy_loss
     worker.critic_loss_fn = ppo_critic_loss
     data = make_batch()
+    if loss_reduction is not None:
+        data["loss_weights"] = compute_loss_reduction_weights(
+            data["loss_mask"], loss_reduction, micro_batch_size=1, max_seq_len=3, dtype=torch.float64
+        )
     if pad_size:
         data = pad_training_input_batch(data, pad_size)
     with patch("torch.cuda.current_device", return_value="cpu"), patch("torch.autocast", return_value=nullcontext()):
@@ -140,3 +152,22 @@ def test_calls_sharing_the_step_normalization_match_one_call(critic, calls):
         assert split.metrics[key] == pytest.approx(baseline.metrics[key], rel=1e-6, abs=1e-7), key
     torch.testing.assert_close(gradient, baseline_gradient)
     torch.testing.assert_close(weight, baseline_weight)
+
+
+@pytest.mark.parametrize(
+    "micro_size, token_budget, calls", [(4, -1, None), (1, -1, None), (1, 11, None), (1, -1, [(0, 1), (1, 4)])]
+)
+def test_kl_loss_uses_the_loss_weights(micro_size, token_budget, calls):
+    """With token-mean loss weights, the KL loss is the step's token mean however the step is split."""
+    data = make_batch()
+    log_probs, _ = TinyModel()(data["sequences"], 3)
+    kl = compute_approx_kl(log_probs, data["base_action_log_probs"], data["loss_mask"], kl_estimator_type="k3")
+    token_mean = (kl.sum() / data["loss_mask"].sum()).item()
+    row_lengths = data["loss_mask"].sum(dim=-1)
+    sequence_mean = (kl.sum(dim=-1)[row_lengths > 0] / row_lengths[row_lengths > 0]).mean().item()
+    assert token_mean != pytest.approx(sequence_mean)
+
+    result, _, _ = run_worker(False, micro_size, token_budget, calls=calls, loss_reduction="token_mean")
+    assert result.metrics["policy_kl"] == pytest.approx(token_mean, rel=1e-6)
+    unweighted, _, _ = run_worker(False, micro_size, token_budget, calls=calls)
+    assert unweighted.metrics["policy_kl"] == pytest.approx(sequence_mean, rel=1e-6)

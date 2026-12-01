@@ -51,6 +51,7 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     PolicyLossType,
     compute_approx_kl,
     ppo_critic_loss,
+    reduce_kl_loss,
     score_centering_weight,
 )
 from skyrl.backends.skyrl_train.utils.profiler import Profiler
@@ -1326,15 +1327,19 @@ class PolicyWorkerBase(Worker):
                     loss_mask=loss_mask,
                     kl_estimator_type=self.cfg.algorithm.kl_estimator_type,
                 )
-                kl_loss = loss_normalization.sequence_mean_contribution(
-                    masked_mean(kl_loss, loss_mask, dim=-1), experience.real_sample_mask
+                kl_loss = reduce_kl_loss(
+                    kl_loss,
+                    loss_mask,
+                    experience.real_sample_mask,
+                    loss_normalization,
+                    loss_weights=experience.loss_weights,
                 )
             else:
                 kl_loss = torch.tensor(0.0)
             kl_loss_term = kl_loss * self.cfg.algorithm.kl_loss_coef
 
-            # DP all-reduce averages gradients, but policy losses are pre-scaled sums
-            # (see `apply_loss_reduction_to_advantages_minibatch`), so we multiply by
+            # DP all-reduce averages gradients, but policy and KL losses are pre-scaled sums
+            # (see `compute_loss_reduction_weights`), so we multiply by
             # dp_size to recover the correct sum reduction across workers.
             grad_sum_correction_factor = self.mesh_rank.dp_size
 

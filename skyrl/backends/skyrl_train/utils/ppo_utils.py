@@ -1219,6 +1219,31 @@ def reduce_loss(
     return (loss * loss_mask).sum() if loss_mask is not None else loss.sum()
 
 
+def reduce_kl_loss(
+    kl: torch.Tensor,
+    loss_mask: torch.Tensor,
+    sample_mask: torch.Tensor,
+    normalization: MinibatchLossNormalization,
+    loss_weights: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """A microbatch's contribution to the optimizer step's KL loss.
+
+    With ``loss_weights`` (see :func:`compute_loss_reduction_weights`), the KL loss has the same
+    reduction as the policy loss. Without them, it is a mean over the step's trained trajectories of
+    each trajectory's token mean.
+
+    Args:
+        kl: Per-token KL of shape (batch_size, response_len), masked by ``loss_mask``.
+        loss_mask: Mask of shape (batch_size, response_len) indicating valid loss tokens.
+        sample_mask: Mask of shape (batch_size,) indicating real rows.
+        normalization: The optimizer step's denominators.
+        loss_weights: Per-token loss-reduction weights of shape (batch_size, response_len).
+    """
+    if loss_weights is not None:
+        return reduce_loss(kl * loss_weights, loss_mask)
+    return normalization.sequence_mean_contribution(masked_mean(kl, loss_mask, dim=-1), sample_mask)
+
+
 def apply_loss_reduction_to_advantages_minibatch(
     advantages: torch.Tensor,
     loss_mask: torch.Tensor,
@@ -1230,14 +1255,43 @@ def apply_loss_reduction_to_advantages_minibatch(
 ) -> torch.Tensor:
     """Scale advantages so that summing produces the desired loss reduction.
 
+    Multiplies ``advantages`` by :func:`compute_loss_reduction_weights`; see it for the arguments.
+
+    Returns:
+        Scaled advantages tensor.
+    """
+    return advantages * compute_loss_reduction_weights(
+        loss_mask,
+        loss_reduction,
+        micro_batch_size=micro_batch_size,
+        max_seq_len=max_seq_len,
+        prompt_boundaries=prompt_boundaries,
+        normalization=normalization,
+        dtype=advantages.dtype,
+    )
+
+
+def compute_loss_reduction_weights(
+    loss_mask: torch.Tensor,
+    loss_reduction: str,
+    micro_batch_size: int,
+    max_seq_len: int,
+    prompt_boundaries: Optional[List[Tuple[int, int]]] = None,
+    normalization: Optional[MinibatchLossNormalization] = None,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Per-token weights whose masked sum with a per-token loss produces ``loss_reduction``.
+
+    ``sum(loss * weights * loss_mask)`` over the optimizer step equals the configured reduction of
+    ``loss``. The policy loss applies them through its advantages; the KL loss applies them directly.
+
     Only trained rows (those with a loss token) and trained prompts count in a mean's denominator.
-    ``advantages`` may be only part of the optimizer step when ``normalization`` describes the
+    ``loss_mask`` may be only part of the optimizer step when ``normalization`` describes the
     whole step, except for "prompt_mean", which counts the prompts in ``prompt_boundaries``.
 
     Args:
-        advantages: Advantage tensor of shape (minibatch_size, seq_len).
-            For step-wise training, minibatch_size can be variable.
         loss_mask: Mask of shape (minibatch_size, seq_len) indicating valid loss tokens.
+            For step-wise training, minibatch_size can be variable.
         loss_reduction: One of "token_mean", "token_mean_legacy", "sequence_mean",
             "seq_mean_token_sum_norm", "prompt_mean".
         micro_batch_size: Number of sequences per micro-batch
@@ -1245,20 +1299,21 @@ def apply_loss_reduction_to_advantages_minibatch(
         prompt_boundaries: Mini-batch-relative (start, end) slices grouping the sequences of
             each prompt. Required for "prompt_mean"; ignored otherwise.
         normalization: The optimizer step's denominators. Defaults to counting this batch.
+        dtype: Floating dtype of the returned weights.
 
     Returns:
-        Scaled advantages tensor.
+        Float weights of the same shape as ``loss_mask``, constant within each row.
     """
-    batch_size = advantages.shape[0]
+    batch_size = loss_mask.shape[0]
     trained_rows = loss_mask.sum(dim=-1) > 0
     # A step that trains nothing still scales finitely, so its masked loss stays zero.
     num_sequences = max(1.0, float(trained_rows.sum()) if normalization is None else normalization.num_sequences)
-    normalized_advantages = torch.zeros_like(advantages)
+    weights = torch.zeros(loss_mask.shape, dtype=dtype, device=loss_mask.device)
 
     # Option 1: token mean
     if loss_reduction == "token_mean":
         num_loss_tokens = float(loss_mask.sum()) if normalization is None else normalization.num_loss_tokens
-        normalized_advantages = advantages / max(1.0, num_loss_tokens)
+        weights[:] = 1.0 / max(1.0, num_loss_tokens)
 
     # Option 1b: legacy token-mean that normalizes per-microbatch then averages across microbatches.
     elif loss_reduction == "token_mean_legacy":
@@ -1268,19 +1323,16 @@ def apply_loss_reduction_to_advantages_minibatch(
         for i in range(num_micro_batches):
             start_idx = i * micro_batch_size
             end_idx = (i + 1) * micro_batch_size
-            mb_advantages = advantages[start_idx:end_idx]
             mb_loss_mask = loss_mask[start_idx:end_idx]
-            mb_advantages = mb_advantages / mb_loss_mask.sum().clamp(min=1)
-            mb_advantages /= num_micro_batches
-            normalized_advantages[start_idx:end_idx] = mb_advantages
+            weights[start_idx:end_idx] = 1.0 / (mb_loss_mask.sum().clamp(min=1) * num_micro_batches)
 
     # Option 2: sequence mean
     elif loss_reduction == "sequence_mean":
-        normalized_advantages = advantages / (num_sequences * loss_mask.sum(dim=-1, keepdim=True).clamp(min=1))
+        weights[:] = 1.0 / (num_sequences * loss_mask.sum(dim=-1, keepdim=True).clamp(min=1))
 
     # Option 3: Dr. GRPO style loss reduction to avoid length bias by normalizing by a constant
     elif loss_reduction == "seq_mean_token_sum_norm":
-        normalized_advantages = advantages / (num_sequences * max_seq_len)
+        weights[:] = 1.0 / (num_sequences * max_seq_len)
 
     # Option 4: Prompt level mean - token mean within each prompt, then average over all prompts.
     # A "prompt" is a group of sequences sharing the same prompt (e.g. the n_samples_per_prompt
@@ -1292,12 +1344,12 @@ def apply_loss_reduction_to_advantages_minibatch(
         num_prompts = max(1, sum(bool(trained_rows[p_start:p_end].any()) for p_start, p_end in prompt_boundaries))
         for p_start, p_end in prompt_boundaries:
             prompt_tokens = loss_mask[p_start:p_end].sum().clamp(min=1)
-            normalized_advantages[p_start:p_end] = advantages[p_start:p_end] / (num_prompts * prompt_tokens)
+            weights[p_start:p_end] = 1.0 / (num_prompts * prompt_tokens)
 
     else:
         raise ValueError(f"Invalid loss reduction type: {loss_reduction}")
 
-    return normalized_advantages
+    return weights
 
 
 # NOTE (erictang000): below ported from verl

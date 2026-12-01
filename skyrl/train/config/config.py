@@ -1210,6 +1210,7 @@ class AlgorithmConfig(BaseConfig):
     Mutually exclusive with ``use_kl_loss``."""
     use_kl_loss: bool = True
     """Apply KL loss in the policy model, as ``policy_loss + kl * kl_loss_coef``.
+    The per-token KL is reduced with ``loss_reduction``, like the policy loss.
     Mutually exclusive with ``use_kl_in_reward``."""
     kl_loss_coef: float = 0.001
     """Coefficient for the KL divergence loss."""
@@ -1256,7 +1257,7 @@ class AlgorithmConfig(BaseConfig):
     """
     loss_reduction: str = "prompt_mean"
     """Loss reduction defaults to ``"prompt_mean"`` and rescales advantages per mini-batch.
-    Available modes:
+    The KL loss (``use_kl_loss=True``) uses the same reduction. Available modes:
 
     - ``"token_mean"``: average loss over all valid tokens in the batch, as in DAPO
       (https://dapo-sia.github.io/).

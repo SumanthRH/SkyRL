@@ -90,6 +90,8 @@ class Experience:
     # packed row); ``None`` when packing is off.
     sub_seq_lengths: Optional[TensorList] = None
     real_sample_mask: Optional[Bool[torch.Tensor, "batch"]] = None  # noqa: F821
+    # Per-token loss-reduction weights the advantages are scaled by; the KL loss applies them too.
+    loss_weights: Optional[Float[torch.Tensor, "batch response_len"]] = None
 
     @torch.no_grad()
     def to_device(self, device: torch.device) -> None:
@@ -106,6 +108,8 @@ class Experience:
             self.returns = to(self.returns, device)
         if self.advantages is not None:
             self.advantages = to(self.advantages, device)
+        if self.loss_weights is not None:
+            self.loss_weights = to(self.loss_weights, device)
         if self.attention_mask is not None:
             self.attention_mask = to(self.attention_mask, device)
         if self.loss_mask is not None:
@@ -141,6 +145,8 @@ class Experience:
             self.returns = pin_memory(self.returns)
         if self.advantages is not None:
             self.advantages = pin_memory(self.advantages)
+        if self.loss_weights is not None:
+            self.loss_weights = pin_memory(self.loss_weights)
         if self.attention_mask is not None:
             self.attention_mask = self.attention_mask.pin_memory()
         if self.loss_mask is not None:

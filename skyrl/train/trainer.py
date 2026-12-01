@@ -43,8 +43,8 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     AdaptiveKLController,
     FixedKLController,
     PolicyLossType,
-    apply_loss_reduction_to_advantages_minibatch,
     compute_approx_kl,
+    compute_loss_reduction_weights,
     get_kl_controller,
 )
 from skyrl.backends.skyrl_train.utils.sample_support import SAMPLE_SUPPORT_FIELD
@@ -1538,10 +1538,11 @@ class RayPPOTrainer:
             rstd = (std / num_actions).clamp(min=1e-8).rsqrt()
             data["advantages"] = (advantages - mean) * rstd
 
-        # Step 2: Loss reduction normalization per mini-batch
-        normalized_advantages = torch.zeros_like(advantages)
+        # Step 2: Loss reduction normalization per mini-batch. The per-token weights scale the
+        # advantages, and the KL loss applies the same weights so it shares the policy loss's reduction.
+        advantages = data["advantages"]
+        loss_weights = torch.zeros_like(advantages)
         for (start_idx, end_idx), normalization in zip(mini_batch_boundaries, normalizations, strict=True):
-            mini_batch = data[start_idx:end_idx]
             # For prompt_mean, select the prompt boundaries falling within this mini-batch
             # and rebase them to mini-batch-relative indices.
             mb_prompt_boundaries = None
@@ -1551,17 +1552,19 @@ class RayPPOTrainer:
                     for p_start, p_end in prompt_boundaries
                     if start_idx <= p_start < end_idx
                 ]
-            normalized_advantages[start_idx:end_idx] = apply_loss_reduction_to_advantages_minibatch(
-                advantages=mini_batch["advantages"],
-                loss_mask=mini_batch["loss_mask"],
+            loss_weights[start_idx:end_idx] = compute_loss_reduction_weights(
+                loss_mask=data["loss_mask"][start_idx:end_idx],
                 loss_reduction=self.cfg.trainer.algorithm.loss_reduction,
                 micro_batch_size=self.cfg.trainer.micro_train_batch_size_per_gpu,
                 max_seq_len=self.cfg.trainer.algorithm.max_seq_len,
                 prompt_boundaries=mb_prompt_boundaries,
                 normalization=normalization,
+                dtype=advantages.dtype,
             )
 
-        data["advantages"] = normalized_advantages
+        data["advantages"] = advantages * loss_weights
+        if self.cfg.trainer.algorithm.use_kl_loss:
+            data["loss_weights"] = loss_weights
         return data
 
     def _execute_training_step(self, model: str, data: TrainingInputBatch) -> Dict[str, float]:

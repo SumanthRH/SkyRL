@@ -762,3 +762,32 @@ def test_batch_advantage_normalization_ignores_padding_rows():
     real = data["advantages"][data["response_mask"].bool()]
     expected = (real - real.mean()) / real.std(unbiased=False) / data["loss_mask"].sum()
     torch.testing.assert_close(normalize(data)[data["response_mask"].bool()], expected)
+
+
+@pytest.mark.parametrize("use_kl_loss", [True, False])
+def test_normalize_advantages_shares_loss_weights_with_the_kl_loss(use_kl_loss):
+    """The advantages are scaled by the per-token loss weights, which the batch carries for the KL loss."""
+    cfg = SkyRLTrainConfig()
+    cfg.trainer.algorithm.loss_reduction = "prompt_mean"
+    cfg.trainer.algorithm.use_kl_loss = use_kl_loss
+    trainer = SimpleNamespace(cfg=cfg)
+    advantages = torch.tensor([[1.0, 1.0], [-2.0, 0.0], [4.0, 4.0]])
+    data = TrainingInputBatch(
+        {
+            "sequences": torch.zeros(3, 4, dtype=torch.long),
+            "attention_mask": torch.ones(3, 4, dtype=torch.long),
+            "advantages": advantages.clone(),
+            "response_mask": torch.tensor([[1, 1], [1, 0], [1, 1]]),
+            "loss_mask": torch.tensor([[1, 1], [1, 0], [1, 1]]),
+        }
+    )
+    normalization = MinibatchLossNormalization.from_batch(data)
+    data = RayPPOTrainer._normalize_advantages(trainer, data, [(0, 3)], [normalization], [(0, 2), (2, 3)])
+
+    # Prompt 0 has 3 loss tokens and prompt 1 has 2, over 2 prompts.
+    expected_weights = torch.tensor([[1 / 6, 1 / 6], [1 / 6, 1 / 6], [1 / 4, 1 / 4]])
+    torch.testing.assert_close(data["advantages"], advantages * expected_weights)
+    if use_kl_loss:
+        torch.testing.assert_close(data["loss_weights"], expected_weights)
+    else:
+        assert "loss_weights" not in data

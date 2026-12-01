@@ -59,6 +59,7 @@ from skyrl.backends.skyrl_train.utils.ppo_utils import (
     PolicyLossRegistry,
     PolicyLossType,
     compute_approx_kl,
+    reduce_kl_loss,
     score_centering_weight,
 )
 from skyrl.backends.skyrl_train.utils.replay_utils import (
@@ -939,15 +940,19 @@ class MegatronModelWrapper:
                     loss_mask=loss_mask,
                     kl_estimator_type=loss_config.kl_estimator_type,
                 )
-                kl_loss = normalization.sequence_mean_contribution(
-                    masked_mean(kl_loss, loss_mask, dim=-1), loss_inputs.real_sample_mask
+                kl_loss = reduce_kl_loss(
+                    kl_loss,
+                    loss_mask,
+                    loss_inputs.real_sample_mask,
+                    normalization,
+                    loss_weights=loss_inputs.loss_weights,
                 )
             else:
                 kl_loss = torch.tensor(0.0, device=logits.device)
             kl_loss_term = kl_loss * loss_config.kl_loss_coef
 
-            # Policy losses are pre-scaled to achieve the correct loss_reduction
-            # when summing across the entire minibatch (see `apply_loss_reduction_to_advantages_minibatch`).
+            # Policy and KL losses are pre-scaled to achieve the correct loss_reduction
+            # when summing across the entire minibatch (see `compute_loss_reduction_weights`).
             loss = (policy_loss + kl_loss_term - entropy_loss_term) * grad_sum_correction_factor
             if draft_loss is not None:
                 loss = loss + mtp_loss_weight * draft_loss * grad_sum_correction_factor
