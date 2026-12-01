@@ -212,7 +212,7 @@ service.stop()                   # closes the tunnel, then writes what is still 
 
 | `--expose` | Reached at | Limits |
 | --- | --- | --- |
-| `cloudflare` | a random `https://*.trycloudflare.com` URL | development only: at most 200 requests in flight per tunnel (more get 429), a response that hasn't started within ~125 s gets 524, no SLA. Adds ~20 ms per call. |
+| `cloudflare` | a random `https://*.trycloudflare.com` URL | development only: at most 200 requests in flight per tunnel (more get 429), a response that hasn't started within ~125 s gets 524 (in token mode a streamed Responses call is kept alive; a non-streamed or Chat Completions call isn't), no SLA. Adds ~20 ms per call. |
 | `external_host` | `http://{host}:{port}` | plain HTTP; the address has to route to this node |
 | `pkg.module:Class` | whatever the class returns | an `skycap.exposure.Exposure` subclass, built with `--expose-kwargs` |
 

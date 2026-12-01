@@ -89,8 +89,9 @@ installed agent gets its trajectory's route on the exposed URL in its sandbox's
 environment (`OPENAI_API_BASE` and `HOSTED_VLLM_API_BASE` for LiteLLM agents such
 as mini-swe-agent, `OPENAI_BASE_URL` for Codex, and placeholder keys);
 Terminus-2 keeps the server's own URL. A quick tunnel takes at most 200 calls in
-flight, and a call whose reply hasn't started after about 125 s fails, so use
-`external_host` for many agents or long replies.
+flight, and a call whose reply hasn't started after about 125 s fails (except a
+streamed Responses call, which skycap keeps alive in token mode), so use
+`external_host` for many agents or long non-streamed replies.
 
 If not one trajectory of the run's first batch has anything to train, the
 generator stops the run instead of taking zero-gradient steps. Each trial's

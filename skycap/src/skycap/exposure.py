@@ -15,7 +15,9 @@ Built in, by name:
 * ``cloudflare``: a Cloudflare quick tunnel (``skycap.tunnel``), a random
   ``https://*.trycloudflare.com`` URL dialed out from this node. No account,
   no inbound port. For development: a quick tunnel takes at most 200 requests
-  in flight and cuts a response that hasn't started within about 125 s.
+  in flight and cuts a response that hasn't started within about 125 s (in
+  token mode the server keeps a streamed Responses call alive; other calls
+  aren't).
 
 Any other way in is an ``Exposure`` subclass, named by import path
 (``"pkg.module:Class"``). The random trajectory id in the path is what a caller

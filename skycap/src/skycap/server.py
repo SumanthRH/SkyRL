@@ -504,18 +504,25 @@ class CaptureServer:
 async def _stream_early(
     request: web.Request, dialect: DialectType, chat: CallRequest, answer: Awaitable[web.StreamResponse]
 ) -> web.StreamResponse:
-    """Opens the event stream before the reply exists, sends an SSE comment every ``KEEPALIVE_SECONDS``
-    while it waits, then writes the reply's events, or ``failed_stream`` for a reply that isn't one.
+    """The reply, as is if it's ready within ``KEEPALIVE_SECONDS``. Otherwise opens the event stream before
+    the reply exists, sends an SSE comment every ``KEEPALIVE_SECONDS`` while it waits, then writes the reply's
+    events, or ``failed_stream`` for a reply that isn't one.
 
     A buffered stream otherwise sends its first byte only when the turn is done, and a proxy may end a
     response that hasn't started by then (a Cloudflare tunnel does after ~125 s). The client resends the
-    call, often with no retry marker (Codex), which samples it again. The call itself runs on whatever
+    call, often with no retry marker (Codex), which samples it again. A reply that's ready in time (most
+    turns, and requests refused before sampling) keeps its status and headers; only a late one is reported
+    in the open stream, with an error status as ``response.failed``. The call itself runs on whatever
     happens to this stream, as without one (``retry``).
     """
     reply_task = asyncio.ensure_future(answer)
+    await asyncio.wait({reply_task}, timeout=KEEPALIVE_SECONDS)
+    if reply_task.done():
+        return reply_task.result()
     stream = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
     try:
         await stream.prepare(request)
+        await stream.write(b": keep-alive\n\n")
         while not reply_task.done():
             await asyncio.wait({reply_task}, timeout=KEEPALIVE_SECONDS)
             if not reply_task.done():
