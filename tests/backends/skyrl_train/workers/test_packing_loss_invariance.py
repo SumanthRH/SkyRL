@@ -72,10 +72,16 @@ def make_batch():
     return data
 
 
-def run_worker(critic, micro_size, token_budget, pad_size=0, calls=None, loss_reduction=None):
+# Rows 0-1 and 2-3 share a prompt; row 3 trains nothing.
+PROMPT_BOUNDARIES = [(0, 2), (2, 4)]
+
+
+def run_worker(critic, micro_size, token_budget, pad_size=0, calls=None, loss_reduction=None, kl_only=False):
     """Train one optimizer step, over ``calls`` (row slices sharing the step's denominators) if given.
 
-    With ``loss_reduction``, the batch carries that reduction's ``loss_weights``, as the trainer sets them.
+    With ``loss_reduction``, the batch carries that reduction's ``loss_reduction_weights`` over
+    ``PROMPT_BOUNDARIES``, as the trainer sets them. With ``kl_only``, the KL loss is the only term
+    with a gradient.
     """
     worker_type = CriticWorkerBase if critic else PolicyWorkerBase
     worker = object.__new__(worker_type)
@@ -83,7 +89,7 @@ def run_worker(critic, micro_size, token_budget, pad_size=0, calls=None, loss_re
     worker.cfg.algorithm.policy_loss_type = "regular"
     worker.cfg.algorithm.use_kl_loss = True
     worker.cfg.algorithm.kl_loss_coef = 0.2
-    worker.cfg.algorithm.use_entropy_loss = True
+    worker.cfg.algorithm.use_entropy_loss = not kl_only
     worker.cfg.algorithm.entropy_loss_coef = 0.1
     worker.cfg.micro_train_batch_size_per_gpu = micro_size
     worker.cfg.max_tokens_per_microbatch = token_budget
@@ -96,9 +102,16 @@ def run_worker(critic, micro_size, token_budget, pad_size=0, calls=None, loss_re
     worker.policy_loss_fn = ppo_policy_loss
     worker.critic_loss_fn = ppo_critic_loss
     data = make_batch()
+    if kl_only:
+        data["advantages"] = torch.zeros_like(data["advantages"])
     if loss_reduction is not None:
-        data["loss_weights"] = compute_loss_reduction_weights(
-            data["loss_mask"], loss_reduction, micro_batch_size=1, max_seq_len=3, dtype=torch.float64
+        data["loss_reduction_weights"] = compute_loss_reduction_weights(
+            data["loss_mask"],
+            loss_reduction,
+            micro_batch_size=1,
+            max_seq_len=3,
+            prompt_boundaries=PROMPT_BOUNDARIES,
+            dtype=torch.float64,
         )
     if pad_size:
         data = pad_training_input_batch(data, pad_size)
@@ -154,20 +167,41 @@ def test_calls_sharing_the_step_normalization_match_one_call(critic, calls):
     torch.testing.assert_close(weight, baseline_weight)
 
 
-@pytest.mark.parametrize(
-    "micro_size, token_budget, calls", [(4, -1, None), (1, -1, None), (1, 11, None), (1, -1, [(0, 1), (1, 4)])]
-)
-def test_kl_loss_uses_the_loss_weights(micro_size, token_budget, calls):
-    """With token-mean loss weights, the KL loss is the step's token mean however the step is split."""
+def expected_kl_losses(model):
+    """The step's KL loss under each reduction, written out from the per-token KL of ``model``."""
     data = make_batch()
-    log_probs, _ = TinyModel()(data["sequences"], 3)
-    kl = compute_approx_kl(log_probs, data["base_action_log_probs"], data["loss_mask"], kl_estimator_type="k3")
-    token_mean = (kl.sum() / data["loss_mask"].sum()).item()
-    row_lengths = data["loss_mask"].sum(dim=-1)
-    sequence_mean = (kl.sum(dim=-1)[row_lengths > 0] / row_lengths[row_lengths > 0]).mean().item()
-    assert token_mean != pytest.approx(sequence_mean)
+    log_probs, _ = model(data["sequences"], 3)
+    loss_mask = data["loss_mask"].to(torch.float64)
+    kl = compute_approx_kl(log_probs, data["base_action_log_probs"], loss_mask, kl_estimator_type="k3")
 
-    result, _, _ = run_worker(False, micro_size, token_budget, calls=calls, loss_reduction="token_mean")
-    assert result.metrics["policy_kl"] == pytest.approx(token_mean, rel=1e-6)
-    unweighted, _, _ = run_worker(False, micro_size, token_budget, calls=calls)
-    assert unweighted.metrics["policy_kl"] == pytest.approx(sequence_mean, rel=1e-6)
+    def token_mean(rows):
+        return kl[rows].sum() / loss_mask[rows].sum()
+
+    # Rows 0-2 train; row 3 has no loss token.
+    return {
+        "token_mean": token_mean([0, 1, 2, 3]),
+        "prompt_mean": (token_mean([0, 1]) + token_mean([2, 3])) / 2,
+        None: (token_mean([0]) + token_mean([1]) + token_mean([2])) / 3,
+    }
+
+
+@pytest.mark.parametrize("loss_reduction", ["token_mean", "prompt_mean", None])
+@pytest.mark.parametrize(
+    "micro_size, token_budget, pad_size, calls",
+    [(4, -1, 0, None), (1, -1, 0, None), (1, 11, 0, None), (1, -1, 0, [(0, 1), (1, 4)]), (2, -1, 3, None)],
+)
+def test_kl_loss_uses_the_loss_reduction_weights(loss_reduction, micro_size, token_budget, pad_size, calls):
+    """The KL loss and its gradient follow the batch's weights however the step is split or padded.
+
+    Without weights, the KL loss is the sequence mean.
+    """
+    model = TinyModel()
+    expected = expected_kl_losses(model)
+    assert len({round(value.item(), 9) for value in expected.values()}) == 3
+    (expected[loss_reduction] * 0.2).backward()
+
+    result, gradient, _ = run_worker(
+        False, micro_size, token_budget, pad_size=pad_size, calls=calls, loss_reduction=loss_reduction, kl_only=True
+    )
+    assert result.metrics["policy_kl"] == pytest.approx(expected[loss_reduction].item(), rel=1e-6)
+    torch.testing.assert_close(gradient, model.weight.grad)

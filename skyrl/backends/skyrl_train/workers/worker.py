@@ -1332,7 +1332,7 @@ class PolicyWorkerBase(Worker):
                     loss_mask,
                     experience.real_sample_mask,
                     loss_normalization,
-                    loss_weights=experience.loss_weights,
+                    loss_reduction_weights=experience.loss_reduction_weights,
                 )
             else:
                 kl_loss = torch.tensor(0.0)

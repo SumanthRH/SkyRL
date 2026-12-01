@@ -945,7 +945,7 @@ class MegatronModelWrapper:
                     loss_mask,
                     loss_inputs.real_sample_mask,
                     normalization,
-                    loss_weights=loss_inputs.loss_weights,
+                    loss_reduction_weights=loss_inputs.loss_reduction_weights,
                 )
             else:
                 kl_loss = torch.tensor(0.0, device=logits.device)

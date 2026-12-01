@@ -1538,10 +1538,10 @@ class RayPPOTrainer:
             rstd = (std / num_actions).clamp(min=1e-8).rsqrt()
             data["advantages"] = (advantages - mean) * rstd
 
-        # Step 2: Loss reduction normalization per mini-batch. The per-token weights scale the
+        # Step 2: Loss reduction normalization per mini-batch. The per-row weights scale the
         # advantages, and the KL loss applies the same weights so it shares the policy loss's reduction.
         advantages = data["advantages"]
-        loss_weights = torch.zeros_like(advantages)
+        loss_reduction_weights = advantages.new_zeros(advantages.shape[0])
         for (start_idx, end_idx), normalization in zip(mini_batch_boundaries, normalizations, strict=True):
             # For prompt_mean, select the prompt boundaries falling within this mini-batch
             # and rebase them to mini-batch-relative indices.
@@ -1552,7 +1552,7 @@ class RayPPOTrainer:
                     for p_start, p_end in prompt_boundaries
                     if start_idx <= p_start < end_idx
                 ]
-            loss_weights[start_idx:end_idx] = compute_loss_reduction_weights(
+            loss_reduction_weights[start_idx:end_idx] = compute_loss_reduction_weights(
                 loss_mask=data["loss_mask"][start_idx:end_idx],
                 loss_reduction=self.cfg.trainer.algorithm.loss_reduction,
                 micro_batch_size=self.cfg.trainer.micro_train_batch_size_per_gpu,
@@ -1562,9 +1562,9 @@ class RayPPOTrainer:
                 dtype=advantages.dtype,
             )
 
-        data["advantages"] = advantages * loss_weights
+        data["advantages"] = advantages * loss_reduction_weights[:, None]
         if self.cfg.trainer.algorithm.use_kl_loss:
-            data["loss_weights"] = loss_weights
+            data["loss_reduction_weights"] = loss_reduction_weights
         return data
 
     def _execute_training_step(self, model: str, data: TrainingInputBatch) -> Dict[str, float]:

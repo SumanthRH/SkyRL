@@ -16,7 +16,10 @@ from skyrl.backends.skyrl_train.inference_servers.engine_utils import (
     get_sampling_params_for_backend,
 )
 from skyrl.backends.skyrl_train.training_batch import TrainingInputBatch
-from skyrl.backends.skyrl_train.utils.ppo_utils import PolicyLossType
+from skyrl.backends.skyrl_train.utils.ppo_utils import (
+    PolicyLossType,
+    compute_loss_reduction_weights,
+)
 from skyrl.backends.skyrl_train.utils.torch_utils import logprobs_from_logits
 from skyrl.train.config import (
     SkyRLLoraConfig,
@@ -842,6 +845,10 @@ async def test_megatron_cp_grad_scaling(ray_init_fixture):
     def run(tp, pp, cp):
         cfg = get_test_actor_config()
         batch = get_test_training_batch(8)
+        # Reduce the KL term with token-mean weights, as the trainer does for loss_reduction=token_mean.
+        batch["loss_reduction_weights"] = compute_loss_reduction_weights(
+            batch["loss_mask"], "token_mean", micro_batch_size=4, max_seq_len=batch["loss_mask"].shape[1]
+        )
 
         cfg.trainer.strategy = "megatron"
         cfg.trainer.placement.policy_num_gpus_per_node = 2

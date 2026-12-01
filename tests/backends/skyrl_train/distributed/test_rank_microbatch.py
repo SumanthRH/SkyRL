@@ -152,6 +152,17 @@ def test_upload_round_trip(packed):
         assert len(unique) < len(originals)
 
 
+@pytest.mark.parametrize("packed, cp_size", [(True, 2), (False, 1)])
+def test_loss_reduction_weights_reach_the_loss_unchanged(packed, cp_size):
+    """The ``[batch]`` KL weights stay in canonical row order on every CP rank, through the upload."""
+    host = _host()
+    weights = torch.tensor([0.5, 0.25, 0.125])
+    host.loss.loss_reduction_weights = weights
+    for cp_rank in range(cp_size):
+        microbatch = build_rank_microbatch(host, *_view(packed=packed, cp_size=cp_size, cp_rank=cp_rank))
+        torch.testing.assert_close(microbatch.to("cpu").loss_inputs.loss_reduction_weights, weights)
+
+
 def test_map_tensors_rebuilds_packed_containers_without_their_pickle_path(monkeypatch):
     """An empty packed field (no routed tokens on this rank) must move like any other."""
 

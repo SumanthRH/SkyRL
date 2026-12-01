@@ -803,9 +803,9 @@ def _kl_loss(kl, loss_mask, loss_reduction=None, prompt_boundaries=None, micro_b
         {"sequences": torch.zeros_like(loss_mask), "loss_mask": loss_mask, "attention_mask": torch.ones_like(loss_mask)}
     )
     normalization = MinibatchLossNormalization.from_batch(batch)
-    loss_weights = None
+    loss_reduction_weights = None
     if loss_reduction is not None:
-        loss_weights = compute_loss_reduction_weights(
+        loss_reduction_weights = compute_loss_reduction_weights(
             loss_mask,
             loss_reduction,
             micro_batch_size=micro_batch_size,
@@ -814,7 +814,7 @@ def _kl_loss(kl, loss_mask, loss_reduction=None, prompt_boundaries=None, micro_b
             normalization=normalization,
         )
     return reduce_kl_loss(
-        kl * loss_mask, loss_mask, batch.real_sample_mask, normalization, loss_weights=loss_weights
+        kl * loss_mask, loss_mask, batch.real_sample_mask, normalization, loss_reduction_weights=loss_reduction_weights
     ).item()
 
 
@@ -853,15 +853,52 @@ class TestReduceKLLoss:
         )
         assert actual == pytest.approx(expected)
 
-    @pytest.mark.parametrize("loss_reduction", ["token_mean", "sequence_mean", "prompt_mean", "token_mean_legacy"])
-    def test_matches_policy_loss_reduction(self, loss_reduction):
-        """The KL loss weighs each token as the policy loss weighs its advantage."""
-        kwargs = dict(micro_batch_size=2, max_seq_len=10, prompt_boundaries=self.PROMPT_BOUNDARIES)
-        policy_loss = reduce_loss(
-            apply_loss_reduction_to_advantages_minibatch(self.KL, self.LOSS_MASK, loss_reduction, **kwargs),
-            self.LOSS_MASK,
+    @pytest.mark.parametrize(
+        "loss_reduction",
+        ["token_mean", "sequence_mean", "seq_mean_token_sum_norm", "prompt_mean", "token_mean_legacy"],
+    )
+    def test_matches_reference_reduction(self, loss_reduction):
+        """On random data, the weighted KL equals each reduction written out directly."""
+        generator = torch.Generator().manual_seed(0)
+        kl = torch.rand(8, 5, generator=generator, dtype=torch.float64)
+        loss_mask = (torch.rand(8, 5, generator=generator) < 0.6).to(torch.float64)
+        loss_mask[5] = 0.0  # a row that trains nothing
+        prompt_boundaries = [(0, 3), (3, 4), (4, 8)]
+        micro_batch_size, max_seq_len = 2, 7
+        trained = loss_mask.sum(dim=-1) > 0
+
+        def token_mean(rows):
+            return (kl[rows] * loss_mask[rows]).sum() / loss_mask[rows].sum().clamp(min=1)
+
+        rows = list(range(8))
+        if loss_reduction == "token_mean":
+            expected = token_mean(rows)
+        elif loss_reduction == "sequence_mean":
+            expected = torch.stack([token_mean([i]) for i in rows if trained[i]]).mean()
+        elif loss_reduction == "seq_mean_token_sum_norm":
+            expected = torch.stack([(kl[i] * loss_mask[i]).sum() / max_seq_len for i in rows if trained[i]]).mean()
+        elif loss_reduction == "prompt_mean":
+            expected = torch.stack(
+                [token_mean(list(range(a, b))) for a, b in prompt_boundaries if trained[a:b].any()]
+            ).mean()
+        else:  # token_mean_legacy: chunks of micro_batch_size rows, every chunk counted
+            expected = torch.stack([token_mean(list(range(i, i + micro_batch_size))) for i in range(0, 8, 2)]).mean()
+
+        actual = _kl_loss(
+            kl,
+            loss_mask,
+            loss_reduction,
+            prompt_boundaries=prompt_boundaries,
+            micro_batch_size=micro_batch_size,
+            max_seq_len=max_seq_len,
         )
-        assert _kl_loss(self.KL, self.LOSS_MASK, loss_reduction, **kwargs) == pytest.approx(policy_loss.item())
+        assert actual == pytest.approx(expected.item())
+
+    def test_weights_are_per_row(self):
+        weights = compute_loss_reduction_weights(
+            self.LOSS_MASK, "prompt_mean", micro_batch_size=1, max_seq_len=2, prompt_boundaries=self.PROMPT_BOUNDARIES
+        )
+        torch.testing.assert_close(weights, torch.tensor([1 / 4, 1 / 10, 1 / 10, 1 / 10]))
 
     @pytest.mark.parametrize("loss_reduction, expected", [("token_mean", 4.0), ("prompt_mean", 6.0)])
     def test_splitting_a_trajectory_into_rows_keeps_its_kl_weight(self, loss_reduction, expected):

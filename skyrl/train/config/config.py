@@ -1210,10 +1210,14 @@ class AlgorithmConfig(BaseConfig):
     Mutually exclusive with ``use_kl_loss``."""
     use_kl_loss: bool = True
     """Apply KL loss in the policy model, as ``policy_loss + kl * kl_loss_coef``.
-    The per-token KL is reduced with ``loss_reduction``, like the policy loss.
+    The per-token KL is reduced with ``loss_reduction``, like the policy loss, using the
+    ``loss_reduction_weights`` that ``RayPPOTrainer`` adds to the training batch. A caller that
+    sends batches without them gets a sequence mean (each trajectory's token mean, averaged).
     Mutually exclusive with ``use_kl_in_reward``."""
     kl_loss_coef: float = 0.001
-    """Coefficient for the KL divergence loss."""
+    """Coefficient for the KL divergence loss.
+    The KL loss's scale follows ``loss_reduction``: with ``"seq_mean_token_sum_norm"`` it is about
+    ``mean response length / max_seq_len`` times a per-token mean, so scale this coefficient up to match."""
     use_entropy_loss: bool = False
     """Add an entropy bonus to the policy loss.
     This encourages exploration by penalizing low-entropy (overly confident) policies."""

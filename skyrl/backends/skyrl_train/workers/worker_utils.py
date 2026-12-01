@@ -180,7 +180,7 @@ class BaseBatchIterator:
             values=batch.get("values"),
             returns=batch.get("returns"),
             advantages=batch.get("advantages"),
-            loss_weights=batch.get("loss_weights"),
+            loss_reduction_weights=batch.get("loss_reduction_weights"),
             attention_mask=batch.get("attention_mask"),
             loss_mask=batch.get("loss_mask"),
             response_mask=batch.get("response_mask"),

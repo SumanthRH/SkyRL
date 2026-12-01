@@ -21,6 +21,7 @@ import torch
 
 from skyrl.backends.skyrl_train.distributed.dispatch import WorkerOutput
 from skyrl.backends.skyrl_train.training_batch import TrainingInputBatch
+from skyrl.backends.skyrl_train.utils.ppo_utils import compute_loss_reduction_weights
 from skyrl.train.config import SkyRLTrainConfig
 from skyrl.train.utils.utils import validate_cfg
 from tests.backends.skyrl_train.gpu.utils import (
@@ -80,8 +81,12 @@ def _make_regularized_batch(seq_lens):
         batch["attention_mask"][row].zero_()
         batch["attention_mask"][row, -length:] = 1
         batch["loss_mask"][row, : row % 4] = 0
-    # A filtered trajectory must remain in the KL sequence denominator.
+    # A trajectory that trains nothing, which must not count in any denominator.
     batch["loss_mask"][-1].zero_()
+    # Reduce the KL term with token-mean weights, as the trainer does for loss_reduction=token_mean.
+    batch["loss_reduction_weights"] = compute_loss_reduction_weights(
+        batch["loss_mask"], "token_mean", micro_batch_size=1, max_seq_len=batch["loss_mask"].shape[1]
+    )
     batch.metadata["global_step"] = 0
     return batch
 

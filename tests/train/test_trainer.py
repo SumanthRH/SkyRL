@@ -765,29 +765,33 @@ def test_batch_advantage_normalization_ignores_padding_rows():
 
 
 @pytest.mark.parametrize("use_kl_loss", [True, False])
-def test_normalize_advantages_shares_loss_weights_with_the_kl_loss(use_kl_loss):
-    """The advantages are scaled by the per-token loss weights, which the batch carries for the KL loss."""
+def test_normalize_advantages_shares_loss_reduction_weights_with_the_kl_loss(use_kl_loss):
+    """Each mini-batch's advantages are scaled by its per-row weights, which the batch carries for the KL loss."""
     cfg = SkyRLTrainConfig()
     cfg.trainer.algorithm.loss_reduction = "prompt_mean"
     cfg.trainer.algorithm.use_kl_loss = use_kl_loss
     trainer = SimpleNamespace(cfg=cfg)
-    advantages = torch.tensor([[1.0, 1.0], [-2.0, 0.0], [4.0, 4.0]])
+    advantages = torch.tensor([[1.0, 1.0], [-2.0, 0.0], [4.0, 4.0], [3.0, 3.0], [5.0, 5.0]])
+    loss_mask = torch.tensor([[1, 1], [1, 0], [1, 1], [1, 1], [0, 1]])
     data = TrainingInputBatch(
         {
-            "sequences": torch.zeros(3, 4, dtype=torch.long),
-            "attention_mask": torch.ones(3, 4, dtype=torch.long),
+            "sequences": torch.zeros(5, 4, dtype=torch.long),
+            "attention_mask": torch.ones(5, 4, dtype=torch.long),
             "advantages": advantages.clone(),
-            "response_mask": torch.tensor([[1, 1], [1, 0], [1, 1]]),
-            "loss_mask": torch.tensor([[1, 1], [1, 0], [1, 1]]),
+            "response_mask": torch.ones(5, 2, dtype=torch.long),
+            "loss_mask": loss_mask,
         }
     )
-    normalization = MinibatchLossNormalization.from_batch(data)
-    data = RayPPOTrainer._normalize_advantages(trainer, data, [(0, 3)], [normalization], [(0, 2), (2, 3)])
+    # Two mini-batches: rows 0-2 (prompts 0-1 and 2) and rows 3-4 (prompts 3 and 4).
+    boundaries = [(0, 3), (3, 5)]
+    normalizations = [MinibatchLossNormalization.from_batch(data[start:end]) for start, end in boundaries]
+    prompt_boundaries = [(0, 2), (2, 3), (3, 4), (4, 5)]
+    data = RayPPOTrainer._normalize_advantages(trainer, data, boundaries, normalizations, prompt_boundaries)
 
-    # Prompt 0 has 3 loss tokens and prompt 1 has 2, over 2 prompts.
-    expected_weights = torch.tensor([[1 / 6, 1 / 6], [1 / 6, 1 / 6], [1 / 4, 1 / 4]])
-    torch.testing.assert_close(data["advantages"], advantages * expected_weights)
+    # Mini-batch 0: prompts with 3 and 2 loss tokens; mini-batch 1: prompts with 2 and 1.
+    expected_weights = torch.tensor([1 / 6, 1 / 6, 1 / 4, 1 / 4, 1 / 2])
+    torch.testing.assert_close(data["advantages"], advantages * expected_weights[:, None])
     if use_kl_loss:
-        torch.testing.assert_close(data["loss_weights"], expected_weights)
+        torch.testing.assert_close(data["loss_reduction_weights"], expected_weights)
     else:
-        assert "loss_weights" not in data
+        assert "loss_reduction_weights" not in data

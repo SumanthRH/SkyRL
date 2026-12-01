@@ -82,6 +82,12 @@ before the loss is called, so the reduction is already baked into the advantages
 loss should therefore sum its masked per-token losses rather than averaging them, or it will apply
 the reduction twice.
 
+The KL loss (`use_kl_loss=true`) uses the same reduction. The trainer computes one weight per row
+with `compute_loss_reduction_weights`, multiplies the advantages by it, and adds the weights to the
+training batch as `loss_reduction_weights`. The worker sums the masked per-token KL multiplied by
+those weights. A custom trainer that bypasses `RayPPOTrainer._normalize_advantages` must set
+`loss_reduction_weights` itself; without them the KL loss falls back to a sequence mean.
+
 Custom losses receive the same `config` object (`AlgorithmConfig`), so any field on it — including
 fields added by subclassing — is available. See the
 [configuration API reference](/docs/api-ref/skyrl/config) for the full field list.
