@@ -88,9 +88,12 @@ Only the harness routes are reachable that way, never the control plane. An
 installed agent gets its trajectory's route on the exposed URL in its sandbox's
 environment (`OPENAI_API_BASE` and `HOSTED_VLLM_API_BASE` for LiteLLM agents such
 as mini-swe-agent, `OPENAI_BASE_URL` for Codex, and placeholder keys);
-Terminus-2 keeps the server's own URL. A quick tunnel takes at most 200 calls in
-flight, and a call whose reply hasn't started after about 125 s fails, so use
-`external_host` for many agents or long replies.
+Terminus-2 keeps the server's own URL. Harbor >= 0.25 refuses kwargs an agent
+doesn't define, so give an installed agent a trial config whose `agent.kwargs`
+are its own: the default template's (`max_turns`, `llm_kwargs`, ...) are
+Terminus-2's. A quick tunnel takes at most 200 calls in flight, and a call whose
+reply hasn't started after about 125 s fails, so use `external_host` for many
+agents or long replies.
 
 If not one trajectory of the run's first batch has anything to train, the
 generator stops the run instead of taking zero-gradient steps. Each trial's

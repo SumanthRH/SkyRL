@@ -384,6 +384,8 @@ class HarborSkycapGenerator(GeneratorInterface):
             # Codex and Harbor's other OpenAI-SDK-style agents read OPENAI_BASE_URL, not the LiteLLM names above.
             env["OPENAI_BASE_URL"] = base_url
             env["MSWEA_API_KEY"] = key
+            # Harbor (>= 0.25) refuses agent kwargs an installed agent doesn't define, such as `api_base`.
+            return config
         kwargs = config["agent"]["kwargs"]
         kwargs["api_base"] = base_url
         llm_kwargs = kwargs.setdefault("llm_kwargs", {})
