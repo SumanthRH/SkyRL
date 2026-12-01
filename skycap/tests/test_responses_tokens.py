@@ -9,7 +9,7 @@ import openai
 import orjson
 import pytest
 
-from skycap import hashing
+from skycap import hashing, server
 from skycap.hashing import MatchKey
 from tests.conftest import openai_client
 from tests.fake_renderer import END, decode, encode
@@ -308,6 +308,39 @@ async def test_the_responses_route_takes_the_trajectorys_own_key() -> None:
         )
 
     assert reply.status == "completed"
+
+
+async def test_a_slow_streamed_call_opens_its_stream_at_once_and_keeps_it_alive(monkeypatch) -> None:
+    # A proxy that ends a response with no first byte (a Cloudflare tunnel, after ~125 s) sees one at once.
+    monkeypatch.setattr(server, "KEEPALIVE_SECONDS", 0.05)
+    async with token_stack() as stack:
+        created = await stack.create()
+        body = {"model": "policy", "input": [user("hi")], "stream": True}
+        _, fast, _ = await post(stack, created, body)
+        stack.engine.delay = 0.3
+        async with stack.http.post(f"{created['base_url']}/responses", json=body) as response:
+            first = await response.content.readuntil(b"\n\n")
+            slow = first + await response.read()
+            status, content_type = response.status, response.content_type
+        async with client(created["base_url"]).responses.stream(model="policy", input=[user("hi")]) as stream:
+            parsed = await stream.get_final_response()
+
+    assert status == 200 and content_type == "text/event-stream"
+    assert first == b": keep-alive\n\n" and slow.count(b": keep-alive") >= 2
+    # The comments aside, the same events as an immediate reply; the SDK reads them as usual.
+    assert event_types(slow) == event_types(fast) and event_types(slow)[-1] == "response.completed"
+    assert parsed.status == "completed" and parsed.output_text
+
+
+async def test_a_call_that_fails_after_its_stream_opened_is_a_failed_response() -> None:
+    async with token_stack() as stack:
+        created = await stack.create()
+        status, body, content_type = await post(stack, created, {"model": "policy", "input": "BOOM", "stream": True})
+        with pytest.raises(openai.APIStatusError):
+            await client(created["base_url"]).responses.create(model="policy", input="BOOM")
+
+    assert status == 200 and content_type == "text/event-stream"
+    assert event_types(body) == ["response.created", "response.failed"]
 
 
 async def test_a_marked_retry_gets_the_original_reply_without_sampling_again() -> None:

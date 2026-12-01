@@ -47,7 +47,7 @@ import hmac
 import logging
 import socket
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -63,9 +63,16 @@ from skycap.trajectory import Status, Trajectory, new_api_key, new_trajectory_id
 
 logger = logging.getLogger(__name__)
 
+#: Seconds between the SSE comments an early-opened stream sends while its reply is sampled (``_stream_early``).
+KEEPALIVE_SECONDS = 10.0
+
 
 class Backend(Protocol):
-    """How a call reaches a model. One per server process: text or tokens."""
+    """How a call reaches a model. One per server process: text or tokens.
+
+    A backend whose streamed replies are built only once the reply is done sets ``buffers_streams``, and
+    the server opens those streams early (``_stream_early``).
+    """
 
     def describe(self) -> dict[str, Any]: ...
     async def start(self) -> None: ...
@@ -461,9 +468,10 @@ class CaptureServer:
                 chat = dialect.get_dialect().parse_request(orjson.loads(raw))
             except (orjson.JSONDecodeError, RequestError) as error:
                 return _openai_error(str(error), 400)
-            return await trajectory.replay.call(
-                request.headers, raw, lambda: self._start(trajectory, request, chat, raw)
-            )
+            answer = trajectory.replay.call(request.headers, raw, lambda: self._start(trajectory, request, chat, raw))
+            if getattr(self.backend, "buffers_streams", False) and dialect.get_dialect().streams_early(chat):
+                return await _stream_early(request, dialect, chat, answer)
+            return await answer
         finally:
             trajectory.inflight.discard(task)
             trajectory.touch()
@@ -491,6 +499,40 @@ class CaptureServer:
         trajectory.inflight.add(work)
         work.add_done_callback(trajectory.inflight.discard)  # type: ignore[arg-type]
         return work
+
+
+async def _stream_early(
+    request: web.Request, dialect: DialectType, chat: CallRequest, answer: Awaitable[web.StreamResponse]
+) -> web.StreamResponse:
+    """Opens the event stream before the reply exists, sends an SSE comment every ``KEEPALIVE_SECONDS``
+    while it waits, then writes the reply's events, or ``failed_stream`` for a reply that isn't one.
+
+    A buffered stream otherwise sends its first byte only when the turn is done, and a proxy may end a
+    response that hasn't started by then (a Cloudflare tunnel does after ~125 s). The client resends the
+    call, often with no retry marker (Codex), which samples it again. The call itself runs on whatever
+    happens to this stream, as without one (``retry``).
+    """
+    reply_task = asyncio.ensure_future(answer)
+    stream = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
+    await stream.prepare(request)
+    while not reply_task.done():
+        await asyncio.wait({reply_task}, timeout=KEEPALIVE_SECONDS)
+        if not reply_task.done():
+            await stream.write(b": keep-alive\n\n")
+    try:
+        reply = reply_task.result()
+        body = reply.body if isinstance(reply, web.Response) and isinstance(reply.body, bytes) else b""
+        if reply.status != 200:
+            error = (orjson.loads(body).get("error") or {}) if body.startswith(b"{") else {}
+            body = dialect.get_dialect().failed_stream(
+                chat, error.get("message") or f"HTTP {reply.status}", code=error.get("code")
+            )
+    except Exception as error:  # noqa: BLE001 - the stream is open: report the failure on it
+        logger.exception("call failed after its stream opened")
+        body = dialect.get_dialect().failed_stream(chat, f"internal error: {error}", code="server_error")
+    await stream.write(body)
+    await stream.write_eof()
+    return stream
 
 
 def _unauthorized() -> web.Response:

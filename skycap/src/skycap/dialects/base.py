@@ -190,6 +190,15 @@ class Dialect(ABC):
             body=error_body(message, kind=kind, code=code), status=status, content_type="application/json"
         )
 
+    def streams_early(self, call: CallRequest) -> bool:
+        """Whether a buffered stream for ``call`` may open before its reply exists: its clients ignore SSE
+        comments while they wait, and read a failure from ``failed_stream`` instead of an HTTP status."""
+        return False
+
+    def failed_stream(self, call: CallRequest, message: str, *, code: str | None = None) -> bytes:
+        """The events that report a failure on a stream that is already open."""
+        raise NotImplementedError
+
     # -- token mode: answer with a sampled turn ---------------------------------
     def unsupported_in_token_mode(self, call: CallRequest) -> str | None:
         """Why skycap can't serve ``call`` when it samples itself, or None. Text mode's upstream may serve it."""
