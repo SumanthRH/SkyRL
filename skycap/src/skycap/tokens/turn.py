@@ -238,7 +238,8 @@ def _bridge(
         previous_prompt = [t for i in matched[:depth] for t in _tokens(graph, i)] + node.tokens.token_ids[:ss]
         previous_completion = node.tokens.token_ids[ss:]
         previous_media = path_media(graph, matched[: depth + 1])
-        rendered = renderer.bridge(previous_prompt, previous_completion, new_messages, tools, previous_media)
+        bridged_messages = _named_tool_results(messages[: depth + 1], new_messages)
+        rendered = renderer.bridge(previous_prompt, previous_completion, bridged_messages, tools, previous_media)
         if rendered is None:
             return None
         chunks, scaffold = attribute(rendered.token_ids[rendered.reused :], rendered.tail_indices, len(new_messages))
@@ -255,6 +256,31 @@ def _bridge(
             chunk_media=attribute_media(list(rendered.media), rendered.reused, chunks),
         )
     return None
+
+
+def _named_tool_results(
+    history: Sequence[Mapping[str, Any]], new_messages: Sequence[Mapping[str, Any]]
+) -> list[Mapping[str, Any]]:
+    """``new_messages``, each tool result without a ``name`` given the name of the call it answers in ``history``.
+
+    A tool result on the Responses API (``function_call_output``) carries only its ``call_id``. A full render
+    takes the tool's name from the call; a bridge sees only the new messages, so a renderer that renders the
+    name (Inkling 2) declines to bridge an unnamed result. Only the bridge gets the name: the stored message,
+    and what it matches on, stay as sent.
+    """
+    names = {
+        call.get("id"): (call.get("function") or {}).get("name")
+        for message in history
+        for call in message.get("tool_calls") or ()
+        if isinstance(call, Mapping)
+    }
+    named = []
+    for message in new_messages:
+        name = names.get(message.get("tool_call_id"))
+        if message.get("role") == "tool" and not message.get("name") and isinstance(name, str) and name:
+            message = {**message, "name": name}
+        named.append(message)
+    return named
 
 
 def path_media(graph: MessageGraph, path: Sequence[int]) -> list[Media]:

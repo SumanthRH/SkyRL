@@ -153,6 +153,27 @@ async def test_reasoning_and_a_call_with_empty_content_are_matched_on_replay() -
     assert all(key(node.message) == node.match_hash for node in model_nodes)
 
 
+async def test_a_tool_result_reaches_the_bridge_named_after_its_call_and_is_stored_as_sent() -> None:
+    # A function_call_output carries only its call_id; a renderer that renders the tool's name (Inkling 2)
+    # can't bridge it without the name, which the call it answers has.
+    async with token_stack(completion=thinking_then_tool) as stack:
+        bridged: list = []
+        bridge = stack.renderer.bridge
+
+        def recording(previous_prompt, previous_completion, new_messages, tools, previous_media=()):
+            bridged.append(list(new_messages))
+            return bridge(previous_prompt, previous_completion, new_messages, tools, previous_media)
+
+        stack.renderer.bridge = recording  # type: ignore[method-assign]
+        created = await stack.create()
+        await tool_loop(stack, created)
+        graph = stack.server.trajectories[created["id"]].graph
+
+    (tool_result,) = [m for messages in bridged for m in messages if m.get("role") == "tool"]
+    assert tool_result["name"] == "search" and tool_result["tool_call_id"]
+    assert [node.message.get("name") for node in graph if node.role == "tool"] == [None]
+
+
 async def test_the_same_conversation_over_chat_and_responses_sends_the_same_prompts() -> None:
     async with token_stack() as stack:
         over_responses = await stack.create()
