@@ -412,7 +412,9 @@ tensor, on one of two side streams, the snapshot is copied to the GPU and XOR'd 
 tensor, then the patch is copied into a pinned staging buffer and the current bytes into the
 snapshot. The workers only checksum and compress. The snapshot lives in pinned memory (8 GiB
 slabs, `_PinnedSlabAllocator`) so these copies are asynchronous, and the queued work is capped
-at `_MAX_GPU_DELTA_INFLIGHT_BYTES` of GPU memory. If the pinned staging pool is disabled (the
+at `_MAX_GPU_DELTA_INFLIGHT_BYTES` (2 GiB) of GPU memory on rank 0. A tensor whose input plus patch is
+larger runs alone, so the peak is max(2 GiB, 2x the largest tensor); the publish log line reports it
+as `gpu_inflight_peak_bytes`. If the pinned staging pool is disabled (the
 largest tensor exceeds its 32 GiB cap), the publisher computes deltas on the CPU.
 
 **Fetch (receiver, before pause).** A control-plane operation the other backends do not have:

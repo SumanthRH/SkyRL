@@ -1496,9 +1496,10 @@ class DeltaWeightSyncConfig(BaseConfig):
     ``cuda``: the XOR and changed-byte count run on rank 0's GPU, and the publish workers only
     checksum and compress, so publish needs fewer CPU cores. Each tensor's snapshot is copied to
     the GPU and the patch and the new snapshot are copied back, about 3x the model size over PCIe
-    per publish, with up to 4 GiB of extra GPU memory in flight. The publisher's snapshot (the same
-    one the CPU path keeps, about the size of the base checkpoint) is held in pinned (page-locked)
-    host memory instead of pageable memory, so the first sync takes longer while it is pinned."""
+    per publish. Rank 0 holds up to max(2 GiB, 2x the largest tensor) of extra GPU memory during
+    the publish; the other ranks hold none. The publisher's snapshot (the same one the CPU path
+    keeps, about the size of the base checkpoint) is held in pinned (page-locked) host memory
+    instead of pageable memory, so the first sync takes longer while it is pinned."""
 
     checkpoint_load_format: Literal["vllm_multi_thread_safetensors", "vllm_fastsafetensors"] = (
         "vllm_multi_thread_safetensors"

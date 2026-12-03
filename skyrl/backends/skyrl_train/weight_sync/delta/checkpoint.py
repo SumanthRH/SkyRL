@@ -47,7 +47,11 @@ _MAX_INFLIGHT_PAYLOAD_UPLOADS = 2
 _SUPPORTED_PUBLISH_DEVICES = ("cpu", "cuda")
 _PINNED_SNAPSHOT_SLAB_BYTES = 8 * 1024**3
 # publish_device="cuda": GPU memory the queued side-stream work may hold (each tensor's input plus its patch).
-_MAX_GPU_DELTA_INFLIGHT_BYTES = 4 * 1024**3
+# A tensor whose input plus patch is larger runs alone, so the peak is max(this, 2 x the largest tensor).
+_MAX_GPU_DELTA_INFLIGHT_BYTES = 2 * 1024**3
+# publish_device="cuda": elements per ``count_nonzero`` call. On CUDA it materializes 8 bytes per element (a 1 GiB
+# tensor needs 9 GiB), so the count runs in chunks of at most ~144 MiB of scratch.
+_GPU_COUNT_NONZERO_CHUNK = 1 << 24
 SUPPORTED_CHECKPOINT_LOAD_FORMATS = frozenset(
     {
         "vllm_fastsafetensors",
@@ -888,6 +892,16 @@ class _GpuDeltaWork:
     event: torch.cuda.Event
 
 
+def _count_nonzero_chunked(t: torch.Tensor) -> torch.Tensor:
+    """``torch.count_nonzero`` of a 1-D tensor, in chunks of ``_GPU_COUNT_NONZERO_CHUNK`` elements."""
+    if t.numel() <= _GPU_COUNT_NONZERO_CHUNK:
+        return torch.count_nonzero(t)
+    total = torch.zeros((), dtype=torch.int64, device=t.device)
+    for start in range(0, t.numel(), _GPU_COUNT_NONZERO_CHUNK):
+        total += torch.count_nonzero(t[start : start + _GPU_COUNT_NONZERO_CHUNK])
+    return total
+
+
 class _PinnedSlabAllocator:
     """Hands out pinned host buffers as slices of large pinned slabs.
 
@@ -1012,6 +1026,8 @@ class DeltaCheckpointPublisher:
         self._delta_stream_idx = 0
         self._gpu_inflight: deque[tuple[torch.cuda.Event, int]] = deque()
         self._gpu_inflight_nbytes = 0
+        # Peak of ``_gpu_inflight_nbytes`` over the current publish, for the publish log line.
+        self._gpu_inflight_peak_nbytes = 0
         # Set per publish: whether the GPU path is usable, and so whether new snapshot entries are pinned.
         self._use_gpu_delta = False
 
@@ -1177,7 +1193,7 @@ class DeltaCheckpointPublisher:
             patch = torch.empty_like(flat)
             patch.copy_(snapshot, non_blocking=True)
             torch.bitwise_xor(flat, patch, out=patch)
-            changed = torch.count_nonzero(patch)
+            changed = _count_nonzero_chunked(patch)
             changed_host = torch.empty((), dtype=changed.dtype, pin_memory=True)
             changed_host.copy_(changed, non_blocking=True)
             xor_host[:nbytes].copy_(patch, non_blocking=True)
@@ -1189,6 +1205,7 @@ class DeltaCheckpointPublisher:
         flat.record_stream(stream)
         self._gpu_inflight.append((event, 2 * nbytes))
         self._gpu_inflight_nbytes += 2 * nbytes
+        self._gpu_inflight_peak_nbytes = max(self._gpu_inflight_peak_nbytes, self._gpu_inflight_nbytes)
         return _GpuDeltaWork(
             name=name,
             dtype=_torch_dtype_name(current.dtype),
@@ -1346,6 +1363,7 @@ class DeltaCheckpointPublisher:
         # only rank 0 publishes
         is_source_rank = rank == 0
         stats = self._empty_stats()
+        self._gpu_inflight_peak_nbytes = 0
         records: list[DeltaTensorRecord] = []
         payload_files: list[str] = []
         payload_tensors: dict[str, torch.Tensor] = {}
@@ -1529,7 +1547,8 @@ class DeltaCheckpointPublisher:
         logger.info(
             "delta checkpoint publish local: rank=%s version=%s base_version=%s tensors=%s payload_files=%s "
             "uncompressed_bytes=%s compressed_bytes=%s compression_ratio=%.6f publish_s=%.3f "
-            "cpu_stage_s=%.3f delta_compute_s=%.3f upload_s=%.3f gpu_tensors=%s",
+            "cpu_stage_s=%.3f delta_compute_s=%.3f upload_s=%.3f gpu_tensors=%s "
+            "gpu_inflight_peak_bytes=%s",
             rank,
             target_version,
             base_version,
@@ -1543,6 +1562,7 @@ class DeltaCheckpointPublisher:
             stats["delta_compute_s"],
             stats["upload_s"],
             int(stats["gpu_tensors"]),
+            self._gpu_inflight_peak_nbytes,
         )
         return DeltaPublishResult(
             rank=rank,

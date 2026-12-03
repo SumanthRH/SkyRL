@@ -12,6 +12,7 @@ from skyrl.backends.skyrl_train.weight_sync.delta.checkpoint import (
     CheckpointIndex,
     DeltaCheckpointPublisher,
     LocalCheckpointStore,
+    _count_nonzero_chunked,
     _PinnedSlabAllocator,
 )
 
@@ -113,11 +114,20 @@ def test_gpu_publish_waits_when_inflight_cap_is_reached(tmp_path, monkeypatch):
     publisher, infos, results = _publish_versions(tmp_path, base_dir, [updated], "cuda")
     assert results[0].stats["gpu_tensors"] == len(base)
     assert not publisher._gpu_inflight
+    # One tensor at a time: the peak is that tensor's input plus its patch.
+    assert publisher._gpu_inflight_peak_nbytes == 2 * 256 * 256 * 2
     store = LocalCheckpointStore(base_model_path=str(base_dir), local_checkpoint_dir=str(tmp_path / "receiver"))
     store.fetch(target_version=1, sync_dir=infos[0]["sync_dir"])
     received = dict(CheckpointIndex(store._current_checkpoint_dir()).iter_tensors())
     for name, t in updated.items():
         assert torch.equal(received[name], t), name
+
+
+def test_count_nonzero_chunked_matches_count_nonzero(monkeypatch):
+    monkeypatch.setattr("skyrl.backends.skyrl_train.weight_sync.delta.checkpoint._GPU_COUNT_NONZERO_CHUNK", 1000)
+    for n in (999, 1000, 1001, 12345):
+        t = torch.randint(0, 4, (n,), dtype=torch.uint8, device="cuda")
+        assert int(_count_nonzero_chunked(t)) == int(torch.count_nonzero(t)), n
 
 
 def test_gpu_publish_converts_dtype_on_device(tmp_path):
