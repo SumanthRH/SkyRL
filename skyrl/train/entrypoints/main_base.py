@@ -422,7 +422,7 @@ class BasePPOExp:
                 "Fault-tolerant rollouts support the synchronous and fully async trainers only; "
                 f"{type(trainer).__name__} overrides train()."
             )
-        if not hasattr(trainer.dispatch, "update_servers"):
+        if not hasattr(trainer.dispatch, "set_servers_for_next_sync"):
             raise ValueError("Fault-tolerant rollouts need the trainer's training workers (no simulated training).")
         from skyrl.backends.skyrl_train.inference_servers.health_manager import (
             ServerHealthManager,

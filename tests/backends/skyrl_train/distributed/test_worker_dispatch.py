@@ -184,6 +184,38 @@ class TestSaveWeights:
         assert call_order == ["pause", "broadcast", "resume"]
 
     @pytest.mark.asyncio
+    async def test_servers_switch_inside_the_pause(self):
+        """Fault-tolerant rollouts: switching servers re-initializes the weight transfer, a
+        collective RPC on every vLLM worker, which deadlocks DP ranks that are still generating."""
+        from skyrl.backends.skyrl_train.workers.worker_dispatch import WorkerDispatch
+
+        call_order = []
+
+        dispatch = WorkerDispatch.__new__(WorkerDispatch)
+        dispatch.colocate_all = False
+        dispatch.cfg = _fft_dispatch_cfg()
+        dispatch._inference_engine_client = AsyncMock()
+        dispatch._inference_engine_client.pause_generation = AsyncMock(side_effect=lambda: call_order.append("pause"))
+        dispatch._inference_engine_client.resume_generation = AsyncMock(side_effect=lambda: call_order.append("resume"))
+        dispatch.update_servers = MagicMock(side_effect=lambda urls: call_order.append(("update", urls)))
+        dispatch._broadcast_to_inference_engines = MagicMock(
+            side_effect=lambda *args, **kwargs: call_order.append("broadcast")
+        )
+        dispatch._prepare_for_weight_sync = AsyncMock()
+        dispatch._finish_weight_sync = MagicMock()
+        dispatch.ensure_active_adapter = MagicMock()
+
+        dispatch.set_servers_for_next_sync(["http://a:8000"])
+        await dispatch.save_weights_for_sampler()
+        await dispatch.save_weights_for_sampler()
+
+        assert call_order == ["pause", ("update", ["http://a:8000"]), "broadcast", "resume"] + [
+            "pause",
+            "broadcast",
+            "resume",
+        ]
+
+    @pytest.mark.asyncio
     async def test_non_colocated_resumes_on_broadcast_failure(self):
         """A failed resume must not hide the broadcast failure."""
         from skyrl.backends.skyrl_train.workers.worker_dispatch import WorkerDispatch

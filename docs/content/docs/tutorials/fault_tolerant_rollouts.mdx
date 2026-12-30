@@ -27,7 +27,7 @@ A server group is one inference engine: its `data_parallel_size` vLLM servers st
 1. **Monitoring.** A background thread polls every server's `/health_generate` every `server_poll_interval_s`. vLLM answers 200 when the engine can run the model, and 503 with a reason otherwise.
 2. **Failover.** When a group fails, it is removed from the router right away. Requests that hit the failed server get a 5xx or lose their connection, and the client retries them through the router for up to `server_error_retry_window_s`. The router policy is `sticky_least_loaded`, so sessions on healthy servers keep their server (and its prefix cache) when servers are removed or added.
 3. **Replacement.** The failed group is shut down and an identical group is started on a fresh placement group, so Ray can place it on a healthy node.
-4. **Rejoining.** Before the next weight sync, the training workers are told the new server set, so the replacement receives that sync. Only after the sync is the replacement added to the router, so it never serves stale weights.
+4. **Rejoining.** At the start of the next weight sync, the training workers switch to the new server set, so the replacement receives that sync. Only after the sync is the replacement added to the router, so it never serves stale weights.
 
 ### Health signals
 
@@ -56,7 +56,7 @@ Detecting a hang takes about `unhealthy_threshold * (server_poll_interval_s + he
 
 ## Limitations
 
-- **Failures during a weight sync are not handled.** The trainer is blocked in the sync until `trainer.weight_sync_timeout_s`, and then the run fails. If it is unset, each weight sync during training is bounded by 600 s, and so is the update of the workers' server set before it, except that the sync in which a replacement joins is not bounded (it may catch up on many weight versions first). A server that fails during generation is handled at the next sync.
+- **Failures during a weight sync are not handled.** The trainer is blocked in the sync until `trainer.weight_sync_timeout_s`, and then the run fails. If it is unset, each weight sync during training is bounded by 600 s, and so are the health checks before it, except that the sync in which a replacement joins (including the switch to the new server set) is not bounded (it may catch up on many weight versions first). A server that fails during generation is handled at the next sync.
 - **Stalls in a busy engine are not detected.** vLLM answers `/health_generate` for an engine that is busy generating without probing it, so an engine whose loop keeps running but makes no progress (for example, requests waiting while zero tokens are scheduled) is not replaced. A hung forward pass or collective blocks the loop and is detected as `probe_timeout`.
 - **Weight sync backends.** Backends that keep state across syncs need their own `update_servers`; the delta backend has one. The others are torn down and re-initialized for the new server set, which is safe for stateless transports such as NCCL.
 - **Recovery time** is dominated by model load: a few minutes per replacement. Throughput while degraded is proportional to the remaining servers.

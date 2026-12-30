@@ -55,6 +55,8 @@ class WorkerDispatch:
 
     # The thread that runs the blocking weight transfer; created on the first sync.
     _weight_sync_executor: Optional[ThreadPoolExecutor] = None
+    # Servers the policy workers switch to at the next weight sync (fault-tolerant rollouts).
+    _next_sync_servers: Optional[List[str]] = None
 
     def __init__(
         self,
@@ -811,6 +813,14 @@ class WorkerDispatch:
             "init_weight_sync_state",
         )
 
+    def set_servers_for_next_sync(self, server_urls: List[str]) -> None:
+        """Make the policy workers sync weights to exactly ``server_urls``, from the next sync on.
+
+        :meth:`save_weights_for_sampler` switches the workers (:meth:`update_servers`) right
+        before the transfer, inside the sync's generation pause where it takes one.
+        """
+        self._next_sync_servers = list(server_urls)
+
     def update_servers(self, server_urls: List[str]) -> None:
         """Make every policy worker sync weights to exactly ``server_urls`` from now on."""
         deadline.ray_get(
@@ -973,6 +983,11 @@ class WorkerDispatch:
         adapter_only_sync = self.colocate_all and self._is_lora_no_merge()
 
         def _transfer() -> None:
+            if self._next_sync_servers is not None:
+                # The switch re-initializes the weight transfer on every server. Under vLLM DP, doing
+                # that while a rank still generates deadlocks the engine, so it shares the transfer's pause.
+                self.update_servers(self._next_sync_servers)
+                self._next_sync_servers = None
             self._broadcast_to_inference_engines(self._inference_engine_client, model_id=model_id)
             self._finish_weight_sync(adapter_only_sync=adapter_only_sync)
 
