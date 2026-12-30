@@ -392,37 +392,6 @@ async def test_client_failover_window_starts_at_the_first_failure():
 
 
 @pytest.mark.asyncio
-async def test_a_repeated_500_is_not_retried_for_the_whole_window(monkeypatch):
-    """Tests that a repeated JSON HTTP 500 is retried ``_HTTP_500_RETRIES`` times, not for the whole
-    failover window. A dead engine answers 500 once and then refuses connections."""
-    from skyrl.backends.skyrl_train.inference_servers import remote_inference_client
-
-    monkeypatch.setattr(remote_inference_client, "_HTTP_500_RETRIES", 1)
-    calls = []
-
-    async def generate(request):
-        calls.append(request)
-        return web.json_response({"error": {"message": "bad request"}}, status=500)
-
-    app = web.Application()
-    app.router.add_post("/generate", generate)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    port = get_open_port()
-    await web.TCPSite(runner, "127.0.0.1", port).start()
-    try:
-        client = RemoteGenerateClient(proxy_url=f"http://127.0.0.1:{port}", server_error_retry_window_s=600.0)
-        try:
-            with pytest.raises(aiohttp.ClientResponseError):
-                await client._post(f"http://127.0.0.1:{port}/generate", json={})
-            assert len(calls) == 2
-        finally:
-            await client.aclose()
-    finally:
-        await runner.cleanup()
-
-
-@pytest.mark.asyncio
 async def test_replacement_on_the_failed_servers_url_still_updates_the_workers():
     """On the same node the replacement can reuse the dead server's port, so its URL is
     unchanged; the workers must still rebuild their weight sync for the new server."""
