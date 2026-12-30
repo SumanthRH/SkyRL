@@ -1104,7 +1104,7 @@ class RayPPOTrainer:
         replacement groups only take traffic after it, so they never serve stale weights.
         If ``trainer.weight_sync_timeout_s`` is unset, ``pre_weight_sync`` and the sync
         are each bounded by ``WEIGHT_SYNC_TIMEOUT_S``, except a sync in which a
-        replacement joins: it may first catch up on many weight versions (delta backend).
+        replacement joins on the delta backend: it may first catch up on many weight versions.
         """
         manager = self.server_health_manager
         if manager is None:
@@ -1118,7 +1118,8 @@ class RayPPOTrainer:
         # pre_weight_sync can reconnect the workers to every server (update_servers).
         async with deadline.step_deadline(self.global_step, default_budget, deadline.WeightSyncTimeoutError):
             replacement_joins = await manager.pre_weight_sync()
-        budget = None if replacement_joins else default_budget
+        catching_up = replacement_joins and self.cfg.generator.inference_engine.weight_sync_backend == "delta"
+        budget = None if catching_up else default_budget
         async with deadline.step_deadline(self.global_step, budget, deadline.WeightSyncTimeoutError):
             await self.dispatch.save_weights_for_sampler()
         await manager.post_weight_sync()

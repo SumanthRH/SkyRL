@@ -459,6 +459,11 @@ class BasePPOExp:
                     await trainer.train()
                     run_status = "success"
                 finally:
+                    # Stops the manager on every exit, including errors raised before the trainers'
+                    # own try/finally (eval before training, on_train_start).
+                    manager = getattr(trainer, "server_health_manager", None)
+                    if manager is not None:
+                        manager.stop()
                     try:
                         await trainer.finalize_metrics(run_status)
                     except Exception as finalization_error:

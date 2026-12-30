@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+import time
 from types import SimpleNamespace
 from typing import List
 
@@ -208,6 +209,61 @@ async def test_restored_group_that_died_before_its_sync_is_not_registered():
     wait_restores(manager)
 
 
+@pytest.mark.asyncio
+async def test_pre_weight_sync_uses_the_poll_in_flight():
+    """Tests that ``pre_weight_sync`` waits for a background poll in flight and uses its results.
+    vLLM shares one in-flight probe per engine, so a second probe would count the same window twice."""
+    manager, _, _, _, _ = make_manager({}, max_failures_to_handle=5, server_poll_interval_s=60)
+    probing, release, probes = threading.Event(), threading.Event(), []
+
+    def probe(url):
+        probes.append(url)
+        probing.set()
+        release.wait(timeout=10)
+        return HealthResult(ServerHealth.UNHEALTHY, "probe_timeout") if url == "http://b:8000" else HEALTHY
+
+    manager._probe = probe
+    background = threading.Thread(target=manager.run)
+    background.start()
+    assert probing.wait(timeout=10)
+    sync = asyncio.ensure_future(manager.pre_weight_sync())
+    await asyncio.sleep(0.2)
+    release.set()
+    await sync
+    manager.stop()
+    background.join(timeout=10)
+    assert len(probes) == 4, "pre_weight_sync probed again"
+    assert manager.group_states() == ["active", "active"]
+
+
+def test_stop_shuts_down_a_replacement_still_starting(monkeypatch):
+    """Tests that ``stop()`` shuts down a replacement whose servers are still starting, instead of
+    registering it."""
+    from skyrl.backends.skyrl_train.inference_servers import health_manager
+
+    manager, groups, _, _, _ = make_manager({"http://b:8000": HealthResult(ServerHealth.UNHEALTHY, "engine_dead")})
+    loading = threading.Event()
+
+    class LoadingGroup(FakeGroup):
+        def start(self, blocking: bool = True):
+            return ["server-ref"]
+
+    def wait(refs, num_returns, timeout):
+        loading.set()
+        time.sleep(0.05)
+        return [], refs
+
+    monkeypatch.setattr(health_manager.ray, "wait", wait)
+    replacement = LoadingGroup(["http://b:9000", "http://b:9001"])
+    groups[1].recreate = lambda **_: replacement
+    poll(manager)
+    assert loading.wait(timeout=10)
+    manager.stop()
+    assert replacement.shut_down
+    assert manager.num_failures == 1, "a stopped restore is not a failure"
+    assert manager.group_states()[1] == "restoring"
+
+
 def test_replacement_that_fails_to_start_is_retried():
     """A replacement landing on a bad node counts as a failure and is retried."""
     unhealthy = HealthResult(ServerHealth.UNHEALTHY, "engine_dead")
@@ -331,6 +387,37 @@ async def test_client_failover_window_starts_at_the_first_failure():
         finally:
             await client.aclose()
             await no_ft.aclose()
+    finally:
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_500_is_not_retried_for_the_whole_window(monkeypatch):
+    """Tests that a repeated JSON HTTP 500 is retried ``_HTTP_500_RETRIES`` times, not for the whole
+    failover window. A dead engine answers 500 once and then refuses connections."""
+    from skyrl.backends.skyrl_train.inference_servers import remote_inference_client
+
+    monkeypatch.setattr(remote_inference_client, "_HTTP_500_RETRIES", 1)
+    calls = []
+
+    async def generate(request):
+        calls.append(request)
+        return web.json_response({"error": {"message": "bad request"}}, status=500)
+
+    app = web.Application()
+    app.router.add_post("/generate", generate)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = get_open_port()
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+    try:
+        client = RemoteGenerateClient(proxy_url=f"http://127.0.0.1:{port}", server_error_retry_window_s=600.0)
+        try:
+            with pytest.raises(aiohttp.ClientResponseError):
+                await client._post(f"http://127.0.0.1:{port}/generate", json={})
+            assert len(calls) == 2
+        finally:
+            await client.aclose()
     finally:
         await runner.cleanup()
 
@@ -479,19 +566,20 @@ class _SyncManager:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "weight_sync_timeout_s, replacement_joins, pre_delay_s, sync_delay_s, times_out",
+    "backend, weight_sync_timeout_s, replacement_joins, pre_delay_s, sync_delay_s, times_out",
     [
-        pytest.param(None, False, 0.0, 0.3, True, id="default-budget"),
-        pytest.param(None, True, 0.0, 0.3, False, id="replacement-catching-up-is-not-bounded"),
-        pytest.param(None, True, 0.3, 0.0, True, id="server-update-is-bounded"),
-        pytest.param(3600.0, False, 0.0, 0.3, False, id="user-timeout-is-used-instead"),
+        pytest.param("nccl", None, False, 0.0, 0.3, True, id="default-budget"),
+        pytest.param("delta", None, True, 0.0, 0.3, False, id="delta-replacement-catching-up-is-not-bounded"),
+        pytest.param("nccl", None, True, 0.0, 0.3, True, id="nccl-replacement-sync-is-bounded"),
+        pytest.param("nccl", None, True, 0.3, 0.0, True, id="server-update-is-bounded"),
+        pytest.param("nccl", 3600.0, False, 0.0, 0.3, False, id="user-timeout-is-used-instead"),
     ],
 )
 async def test_weight_sync_budget(
-    monkeypatch, weight_sync_timeout_s, replacement_joins, pre_delay_s, sync_delay_s, times_out
+    monkeypatch, backend, weight_sync_timeout_s, replacement_joins, pre_delay_s, sync_delay_s, times_out
 ):
     """Without trainer.weight_sync_timeout_s a hung sync fails the run instead of blocking it, except
-    for the sync in which a replacement joins, which may first replay many weight versions."""
+    for the sync in which a replacement joins on the delta backend, which may first replay many weight versions."""
     from skyrl.backends.skyrl_train.inference_servers import health_manager
     from skyrl.train.trainer import RayPPOTrainer
     from skyrl.train.utils.deadline import WeightSyncTimeoutError
@@ -502,7 +590,10 @@ async def test_weight_sync_budget(
         await asyncio.sleep(sync_delay_s)
 
     trainer = object.__new__(RayPPOTrainer)
-    trainer.cfg = SimpleNamespace(trainer=SimpleNamespace(weight_sync_timeout_s=weight_sync_timeout_s))
+    trainer.cfg = SimpleNamespace(
+        trainer=SimpleNamespace(weight_sync_timeout_s=weight_sync_timeout_s),
+        generator=SimpleNamespace(inference_engine=SimpleNamespace(weight_sync_backend=backend)),
+    )
     trainer.global_step = 1
     trainer.dispatch = SimpleNamespace(save_weights_for_sampler=slow_sync)
     trainer.server_health_manager = _SyncManager(replacement_joins, pre_delay_s)

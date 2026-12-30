@@ -96,6 +96,10 @@ from skyrl.env_vars import (
 from skyrl.train.utils import deadline
 
 _DATA_PLANE_RETRIES = 30
+# Retries of a JSON HTTP 500 within the server-error retry window. A dead vLLM engine answers its in-flight
+# requests with one 500 (EngineDeadError) and then refuses connections, which the router reports as a
+# plain-text 500; the non-JSON branch retries those for the whole window.
+_HTTP_500_RETRIES = 5
 
 SKYRL_LORA_ADAPTER_NAME = "skyrl-lora"
 """Default LoRA adapter name used for single-LoRA training inside SkyRL."""
@@ -330,6 +334,7 @@ class RemoteGenerateClient:
         # generation can run for minutes before its server dies.
         deadline: Optional[float] = None
         attempt = 0
+        num_500s = 0
         while attempt < _DATA_PLANE_RETRIES or (deadline is not None and time.monotonic() < deadline):
             attempt += 1
             try:
@@ -374,6 +379,10 @@ class RemoteGenerateClient:
             except aiohttp.ClientResponseError as exc:
                 if exc.status < 500 or self.server_error_retry_window_s <= 0:
                     raise
+                if exc.status == 500:
+                    num_500s += 1
+                    if num_500s > _HTTP_500_RETRIES:
+                        raise
                 if deadline is None:
                     deadline = time.monotonic() + self.server_error_retry_window_s
                 elif time.monotonic() >= deadline:

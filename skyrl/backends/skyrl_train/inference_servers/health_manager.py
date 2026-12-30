@@ -155,6 +155,9 @@ class ServerHealthManager:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._restore_threads: Dict[int, threading.Thread] = {}
+        # Held for a whole poll (probes and handling). vLLM shares one in-flight probe per engine, so
+        # concurrent polls would see, and count, the same answer.
+        self._poll_lock = threading.Lock()
         if ft_cfg.health_check_timeout_s <= ft_cfg.health_generate_timeout_s:
             raise ValueError(
                 "trainer.fault_tolerance.health_check_timeout_s must exceed health_generate_timeout_s, "
@@ -194,10 +197,15 @@ class ServerHealthManager:
             self._thread.start()
 
     def stop(self) -> None:
+        """Stop polling and restoring; a replacement still starting is shut down."""
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=self._cfg.health_check_timeout_s + 5)
             self._thread = None
+        threads, self._restore_threads = list(self._restore_threads.values()), {}
+        for thread in threads:
+            # A restore blocked waiting for its placement group shuts its group down once that returns.
+            thread.join(timeout=GROUP_SHUTDOWN_TIMEOUT_S + 5)
 
     def _require_health_endpoint(self) -> None:
         """Fail fast on a vLLM without ``/health_generate``.
@@ -220,7 +228,10 @@ class ServerHealthManager:
         """Background loop: poll server health and replace failed groups."""
         while not self._stop_event.is_set():
             try:
-                self._check_and_handle(self._cfg.unhealthy_threshold)
+                with self._poll_lock:
+                    if self._stop_event.is_set():
+                        return
+                    self._check_and_handle(self._cfg.unhealthy_threshold)
             except Exception as e:  # noqa: BLE001 - surfaced via raise_if_fatal
                 logger.exception(f"ServerHealthManager: fatal error: {e}")
                 self._fatal_error = e
@@ -357,9 +368,11 @@ class ServerHealthManager:
                 self._start_group(replacement, self._cfg.timeout_to_restore_servers_in_s)
                 break
             except Exception as e:  # noqa: BLE001 - e.g. a bad node or PG timeout
-                logger.error(f"ServerHealthManager: replacement for group {server_group_id} failed to start: {e!r}")
                 if replacement is not None:
                     self._shutdown_quietly(replacement)
+                if self._stop_event.is_set():
+                    return
+                logger.error(f"ServerHealthManager: replacement for group {server_group_id} failed to start: {e!r}")
                 with self._lock:
                     try:
                         self._count_failure(f"Could not restore inference server group {server_group_id}")
@@ -367,24 +380,31 @@ class ServerHealthManager:
                         return
                 old = replacement or old
         with self._lock:
-            g.group = replacement
-            g.consecutive_unhealthy = 0
-            g.state = GroupState.PENDING_WEIGHT_SYNC
+            stopped = self._stop_event.is_set()
+            if not stopped:
+                g.group = replacement
+                g.consecutive_unhealthy = 0
+                g.state = GroupState.PENDING_WEIGHT_SYNC
+        if stopped:
+            self._shutdown_quietly(replacement)
+            return
         logger.info(
             f"ServerHealthManager: group {server_group_id} restored in {time.monotonic() - start:.0f}s "
             f"({replacement.get_server_urls()}); waiting for the next weight sync"
         )
 
-    @staticmethod
-    def _start_group(group: ServerGroup, timeout_s: float) -> None:
-        start = time.monotonic()
+    def _start_group(self, group: ServerGroup, timeout_s: float) -> None:
+        """Start ``group`` and wait for its servers; gives up when :meth:`stop` is called."""
+        deadline = time.monotonic() + timeout_s
         refs = group.start(blocking=False)
-        if refs:
-            remaining = max(0.0, timeout_s - (time.monotonic() - start))
-            _, not_ready = ray.wait(refs, num_returns=len(refs), timeout=remaining)
-            if not_ready:
+        while refs:
+            if self._stop_event.is_set():
+                raise RuntimeError("ServerHealthManager stopped")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError(f"servers not ready after {timeout_s}s")
-            ray.get(refs)
+            ready, refs = ray.wait(refs, num_returns=len(refs), timeout=min(remaining, 1.0))
+            ray.get(ready)
 
     @staticmethod
     def _shutdown_quietly(group: ServerGroup) -> None:
@@ -434,7 +454,15 @@ class ServerHealthManager:
 
     def _pre_weight_sync(self) -> bool:
         self.raise_if_fatal()
-        self._check_and_handle(self._cfg.unhealthy_threshold)
+        if self._poll_lock.acquire(blocking=False):
+            try:
+                self._check_and_handle(self._cfg.unhealthy_threshold)
+            finally:
+                self._poll_lock.release()
+        else:
+            # The background poll is probing the same window: wait for it and use its results.
+            with self._poll_lock:
+                pass
         with self._lock:
             self.raise_if_fatal()
             replacement_joins = False
