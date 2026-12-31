@@ -457,15 +457,10 @@ class ServerHealthManager:
 
     def _pre_weight_sync(self) -> bool:
         self.raise_if_fatal()
-        if self._poll_lock.acquire(blocking=False):
-            try:
-                self._check_and_handle(self._cfg.unhealthy_threshold)
-            finally:
-                self._poll_lock.release()
-        else:
-            # The background poll is probing the same window: wait for it and use its results.
-            with self._poll_lock:
-                pass
+        # Waits for a background poll in flight, then probes again: the in-flight poll's answers may
+        # predate a failure, and a probe started after it gets an answer of its own.
+        with self._poll_lock:
+            self._check_and_handle(self._cfg.unhealthy_threshold)
         with self._lock:
             self.raise_if_fatal()
             replacement_joins = False

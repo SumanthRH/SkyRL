@@ -210,33 +210,26 @@ async def test_restored_group_that_died_before_its_sync_is_not_registered():
 
 
 class _SignalingLock:
-    """A lock that sets ``contended`` when a non-blocking acquire finds it held."""
+    """A lock that sets ``contended`` when an acquire finds it held."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self.contended = threading.Event()
 
-    def acquire(self, blocking: bool = True) -> bool:
-        acquired = self._lock.acquire(blocking=blocking)
-        if not acquired:
-            self.contended.set()
-        return acquired
-
-    def release(self) -> None:
-        self._lock.release()
-
     def __enter__(self):
-        self._lock.acquire()
+        if not self._lock.acquire(blocking=False):
+            self.contended.set()
+            self._lock.acquire()
 
     def __exit__(self, *exc):
         self._lock.release()
 
 
 @pytest.mark.asyncio
-async def test_pre_weight_sync_uses_the_poll_in_flight():
-    """Tests that ``pre_weight_sync`` waits for a background poll in flight and uses its results.
+async def test_pre_weight_sync_waits_for_the_poll_in_flight():
+    """Tests that ``pre_weight_sync`` waits for a background poll in flight before probing.
 
-    vLLM shares one in-flight probe per engine, so a second probe would count the same window twice.
+    vLLM shares one in-flight probe per engine, so probing during the poll would count the same window twice.
     """
     manager, _, _, _, _ = make_manager({}, max_failures_to_handle=5, server_poll_interval_s=60)
     probing, release, probes = threading.Event(), threading.Event(), []
@@ -245,7 +238,9 @@ async def test_pre_weight_sync_uses_the_poll_in_flight():
         probes.append(url)
         probing.set()
         release.wait(timeout=10)
-        return HealthResult(ServerHealth.UNHEALTHY, "probe_timeout") if url == "http://b:8000" else HEALTHY
+        # Only the first probe of b:8000 times out: the window of the poll in flight.
+        slow = url == "http://b:8000" and probes.count(url) == 1
+        return HealthResult(ServerHealth.UNHEALTHY, "probe_timeout") if slow else HEALTHY
 
     manager._probe = probe
     manager._poll_lock = poll_lock = _SignalingLock()
@@ -256,13 +251,15 @@ async def test_pre_weight_sync_uses_the_poll_in_flight():
         sync = asyncio.ensure_future(manager.pre_weight_sync())
         contended = await asyncio.to_thread(poll_lock.contended.wait, 10)
         assert contended, "pre_weight_sync did not find the poll in flight"
+        await asyncio.sleep(0.1)
+        assert not sync.done(), "pre_weight_sync did not wait for the poll in flight"
         release.set()
         await sync
     finally:
         release.set()
         manager.stop()
         background.join(timeout=10)
-    assert len(probes) == 4, "pre_weight_sync probed again"
+    assert len(probes) == 8, "pre_weight_sync did not probe after the poll in flight"
     assert manager.group_states() == ["active", "active"]
 
 
