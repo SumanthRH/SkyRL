@@ -209,6 +209,29 @@ async def test_restored_group_that_died_before_its_sync_is_not_registered():
     wait_restores(manager)
 
 
+class _SignalingLock:
+    """A lock that sets ``contended`` when a non-blocking acquire finds it held."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.contended = threading.Event()
+
+    def acquire(self, blocking: bool = True) -> bool:
+        acquired = self._lock.acquire(blocking=blocking)
+        if not acquired:
+            self.contended.set()
+        return acquired
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self):
+        self._lock.acquire()
+
+    def __exit__(self, *exc):
+        self._lock.release()
+
+
 @pytest.mark.asyncio
 async def test_pre_weight_sync_uses_the_poll_in_flight():
     """Tests that ``pre_weight_sync`` waits for a background poll in flight and uses its results.
@@ -223,11 +246,12 @@ async def test_pre_weight_sync_uses_the_poll_in_flight():
         return HealthResult(ServerHealth.UNHEALTHY, "probe_timeout") if url == "http://b:8000" else HEALTHY
 
     manager._probe = probe
+    manager._poll_lock = poll_lock = _SignalingLock()
     background = threading.Thread(target=manager.run)
     background.start()
     assert probing.wait(timeout=10)
     sync = asyncio.ensure_future(manager.pre_weight_sync())
-    await asyncio.sleep(0.2)
+    assert await asyncio.to_thread(poll_lock.contended.wait, 10), "pre_weight_sync did not find the poll in flight"
     release.set()
     await sync
     manager.stop()
