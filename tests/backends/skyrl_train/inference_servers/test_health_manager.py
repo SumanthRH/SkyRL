@@ -235,7 +235,9 @@ class _SignalingLock:
 @pytest.mark.asyncio
 async def test_pre_weight_sync_uses_the_poll_in_flight():
     """Tests that ``pre_weight_sync`` waits for a background poll in flight and uses its results.
-    vLLM shares one in-flight probe per engine, so a second probe would count the same window twice."""
+
+    vLLM shares one in-flight probe per engine, so a second probe would count the same window twice.
+    """
     manager, _, _, _, _ = make_manager({}, max_failures_to_handle=5, server_poll_interval_s=60)
     probing, release, probes = threading.Event(), threading.Event(), []
 
@@ -249,20 +251,23 @@ async def test_pre_weight_sync_uses_the_poll_in_flight():
     manager._poll_lock = poll_lock = _SignalingLock()
     background = threading.Thread(target=manager.run)
     background.start()
-    assert probing.wait(timeout=10)
-    sync = asyncio.ensure_future(manager.pre_weight_sync())
-    assert await asyncio.to_thread(poll_lock.contended.wait, 10), "pre_weight_sync did not find the poll in flight"
-    release.set()
-    await sync
-    manager.stop()
-    background.join(timeout=10)
+    try:
+        assert probing.wait(timeout=10)
+        sync = asyncio.ensure_future(manager.pre_weight_sync())
+        contended = await asyncio.to_thread(poll_lock.contended.wait, 10)
+        assert contended, "pre_weight_sync did not find the poll in flight"
+        release.set()
+        await sync
+    finally:
+        release.set()
+        manager.stop()
+        background.join(timeout=10)
     assert len(probes) == 4, "pre_weight_sync probed again"
     assert manager.group_states() == ["active", "active"]
 
 
 def test_stop_shuts_down_a_replacement_still_starting(monkeypatch):
-    """Tests that ``stop()`` shuts down a replacement whose servers are still starting, instead of
-    registering it."""
+    """Tests that ``stop()`` shuts down a replacement whose servers are still starting, instead of registering it."""
     from skyrl.backends.skyrl_train.inference_servers import health_manager
 
     manager, groups, _, _, _ = make_manager({"http://b:8000": HealthResult(ServerHealth.UNHEALTHY, "engine_dead")})
@@ -571,8 +576,11 @@ class _SyncManager:
 async def test_weight_sync_budget(
     monkeypatch, backend, weight_sync_timeout_s, replacement_joins, pre_delay_s, sync_delay_s, times_out
 ):
-    """Without trainer.weight_sync_timeout_s a hung sync fails the run instead of blocking it, except
-    for the sync in which a replacement joins on the delta backend, which may first replay many weight versions."""
+    """Tests that without trainer.weight_sync_timeout_s a hung sync fails the run instead of blocking it.
+
+    The exception is the sync in which a replacement joins on the delta backend, which may first replay many
+    weight versions.
+    """
     from skyrl.backends.skyrl_train.inference_servers import health_manager
     from skyrl.train.trainer import RayPPOTrainer
     from skyrl.train.utils.deadline import WeightSyncTimeoutError

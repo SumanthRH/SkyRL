@@ -203,9 +203,10 @@ class ServerHealthManager:
             self._thread.join(timeout=self._cfg.health_check_timeout_s + 5)
             self._thread = None
         threads, self._restore_threads = list(self._restore_threads.values()), {}
+        deadline = time.monotonic() + GROUP_SHUTDOWN_TIMEOUT_S + 5
         for thread in threads:
-            # A restore blocked waiting for its placement group shuts its group down once that returns.
-            thread.join(timeout=GROUP_SHUTDOWN_TIMEOUT_S + 5)
+            # A restore blocked waiting for its placement group gives up once that returns.
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
     def _require_health_endpoint(self) -> None:
         """Fail fast on a vLLM without ``/health_generate``.
@@ -396,6 +397,8 @@ class ServerHealthManager:
     def _start_group(self, group: ServerGroup, timeout_s: float) -> None:
         """Start ``group`` and wait for its servers; gives up when :meth:`stop` is called."""
         deadline = time.monotonic() + timeout_s
+        if self._stop_event.is_set():
+            raise RuntimeError("ServerHealthManager stopped")
         refs = group.start(blocking=False)
         while refs:
             if self._stop_event.is_set():
