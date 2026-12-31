@@ -82,7 +82,7 @@ class FakeDispatch:
     def __init__(self):
         self.calls = []
 
-    def update_servers(self, urls):
+    def set_servers_for_next_sync(self, urls):
         self.calls.append(("update", urls))
 
 

@@ -1100,7 +1100,7 @@ class RayPPOTrainer:
     async def _sync_weights_with_fault_tolerance(self) -> None:
         """Weight sync bracketed by the ``ServerHealthManager`` hooks.
 
-        Server group changes are applied on the workers before the sync, and
+        Server group changes reach the workers at the start of the sync, and
         replacement groups only take traffic after it, so they never serve stale weights.
         If ``trainer.weight_sync_timeout_s`` is unset, ``pre_weight_sync`` and the sync
         are each bounded by ``WEIGHT_SYNC_TIMEOUT_S``, except a sync in which a
@@ -1115,7 +1115,7 @@ class RayPPOTrainer:
         )
 
         default_budget = WEIGHT_SYNC_TIMEOUT_S if self.cfg.trainer.weight_sync_timeout_s is None else None
-        # pre_weight_sync can reconnect the workers to every server (update_servers).
+        # pre_weight_sync health-checks every server.
         async with deadline.step_deadline(self.global_step, default_budget, deadline.WeightSyncTimeoutError):
             replacement_joins = await manager.pre_weight_sync()
         catching_up = replacement_joins and self.cfg.generator.inference_engine.weight_sync_backend == "delta"

@@ -121,7 +121,7 @@ class ServerHealthManager:
         server_groups: The engines' server groups, in engine order.
         router_url: Base URL of the vllm-router (``/add_worker``, ``/remove_worker``).
         worker_dispatch: The trainer's ``WorkerDispatch``; receives
-            ``update_servers`` from :meth:`pre_weight_sync`.
+            ``set_servers_for_next_sync`` from :meth:`pre_weight_sync`.
         inference_client: The driver's ``RemoteInferenceClient``; its ``server_urls``
             (pause/resume and sleep/wake fan-out) is kept equal to the servers of
             non-failed groups.
@@ -443,9 +443,9 @@ class ServerHealthManager:
         """Call before a weight sync.
 
         Health-checks every group that is up, so a group that failed since the last
-        poll is dropped before the sync's fan-out reaches it, then sends the training
-        workers the server set for this sync (``update_servers``). Raises if the
-        failure budget is spent.
+        poll is dropped before the sync's fan-out reaches it, then hands the training
+        workers the server set for this sync (``set_servers_for_next_sync``; the sync
+        switches them inside its generation pause). Raises if the failure budget is spent.
 
         Returns:
             Whether a replacement group receives its first weights in this sync.
@@ -480,7 +480,7 @@ class ServerHealthManager:
                 # The inference world size is cached on the client; it changed.
                 self._inference_client._world_size = None
                 logger.info(f"ServerHealthManager: weight sync servers changed: now {target}")
-                self._worker_dispatch.update_servers(target)
+                self._worker_dispatch.set_servers_for_next_sync(target)
                 self._workers_stale = False
             self._weight_sync_in_progress = True
             return replacement_joins
